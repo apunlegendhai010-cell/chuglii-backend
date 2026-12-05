@@ -1572,7 +1572,11 @@ func embedURLForHostLink(host, link string) string {
 		return link
 	}
 	if strings.Contains(normalizedHost, "gofile") || strings.Contains(normalizedLink, "gofile.io/") ||
-		strings.Contains(normalizedHost, "vikingfile") || strings.Contains(normalizedLink, "vikingfile.com/") {
+		strings.Contains(normalizedHost, "vikingfile") || strings.Contains(normalizedLink, "vikingfile.com/") ||
+		strings.Contains(normalizedHost, "fileditch") || strings.Contains(normalizedLink, "fileditch") ||
+		strings.Contains(normalizedHost, "streamain") || strings.Contains(normalizedLink, "streamain.com/") {
+		// Direct-file hosts: the link itself is the playable file or a watch
+		// page that must be opened top-level. No embed/relay URL exists.
 		return ""
 	}
 	return ""
@@ -1635,7 +1639,9 @@ func videoURLForHostLink(host, link string) string {
 		}
 		return link
 	case strings.Contains(normalizedHost, "gofile") || strings.Contains(normalizedLink, "gofile.io/") ||
-		strings.Contains(normalizedHost, "vikingfile") || strings.Contains(normalizedLink, "vikingfile.com/"):
+		strings.Contains(normalizedHost, "vikingfile") || strings.Contains(normalizedLink, "vikingfile.com/") ||
+		strings.Contains(normalizedHost, "fileditch") || strings.Contains(normalizedLink, "fileditch") ||
+		strings.Contains(normalizedHost, "streamain") || strings.Contains(normalizedLink, "streamain.com/"):
 		return ""
 	default:
 		return ""
