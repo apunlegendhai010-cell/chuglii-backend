@@ -227,6 +227,18 @@ func (u *StreamtapeUploader) getUploadURL() (string, error) {
 		}
 		if serverResp.Status != 200 {
 			err = fmt.Errorf("API error %d: %s", serverResp.Status, serverResp.Msg)
+			// A full folder is an account-level capacity limit. Rotate to the
+			// next configured account if we have one; otherwise surface it so
+			// the caller disables the host fleet-wide instead of retrying every
+			// remaining file against the same full folder.
+			if isStreamtapeFolderFull(err) {
+				if u.creds.count() > 1 {
+					u.creds.rotateReason("folder full")
+					lastErr = err
+					continue
+				}
+				return "", err
+			}
 			// A rejected credential — rotate to the next pair in the pool.
 			if isUploadAuthError(err) {
 				if u.creds.count() > 1 {
@@ -257,6 +269,22 @@ func splitStreamtapeCred(cred string) (login, key string, ok bool) {
 		return "", "", false
 	}
 	return cred[:idx], cred[idx+1:], true
+}
+
+// isStreamtapeFolderFull reports whether Streamtape rejected the request
+// because the destination folder (the account's storage) is full. Live wording
+// is "This folder is full of videos, cannot continue"; the other needles keep
+// the match robust to small wording changes. This is an account-level capacity
+// limit, not a dead credential, so the caller rotates to another account when
+// one is configured.
+func isStreamtapeFolderFull(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "folder is full") ||
+		strings.Contains(msg, "folder full") ||
+		strings.Contains(msg, "full of videos")
 }
 
 func (u *StreamtapeUploader) uploadFile(filePath, uploadURL string, progress ProgressFunc) (string, error) {
