@@ -581,6 +581,12 @@ func isFailFastError(err error) bool {
 		// when uploading with the shared guest key) are account-level and will
 		// not resolve on retry — bail so the next host in the chain is tried.
 		strings.Contains(msg, "http 403") ||
+		// A rejected image-host token (ImgChest's "token rejected (http 401
+		// unauthenticated)") is account-level too: every image would re-upload
+		// itself three times against a credential that cannot work.
+		strings.Contains(msg, "http 401") ||
+		strings.Contains(msg, "token rejected") ||
+		strings.Contains(msg, "unauthenticated") ||
 		strings.Contains(msg, "requires authentication") ||
 		strings.Contains(msg, "access denied") ||
 		strings.Contains(msg, "forbidden")

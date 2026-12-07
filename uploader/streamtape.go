@@ -103,10 +103,17 @@ type StreamtapeUploader struct {
 // a credential is invalidated. A single
 // login+key retains the existing single-credential behavior.
 func NewStreamtapeUploader(login, key string) *StreamtapeUploader {
+	login = strings.TrimSpace(login)
+	key = strings.TrimSpace(key)
 	ring := newKeyRing(buildStreamtapeCredList(login, key))
-	if ring.count() == 0 {
-		// Keep a single dead credential in the ring so callers get a clear
-		// "authentication failed" instead of an empty-key panic.
+	if ring.count() == 0 && strings.Trim(login+key, " ,\t\n") != "" {
+		// Keep a single (possibly half-configured) credential in the ring so a
+		// typo'd login/key surfaces as a clear "authentication failed" instead
+		// of an empty-key panic. A COMPLETELY empty pair must stay empty: the
+		// central key store clears Streamtape by setting both to "" when the
+		// operator deletes the last account, and synthesizing ":" here made the
+		// host look configured, so every file still tried it and logged
+		// "API error 403: Authentication failed" (captured on node-4).
 		ring = newKeyRing(login + ":" + key)
 	}
 	ring.host = "Streamtape"

@@ -168,3 +168,29 @@ func TestStreamtapeFolderFullSingleAccountIsAccountDisabled(t *testing.T) {
 		t.Fatalf("folder full must disable the account fleet-wide: %v", err)
 	}
 }
+
+// TestNewStreamtapeUploaderEmptyPairStaysEmpty pins the regression behind the
+// fleet's "API error 403: Authentication failed" noise: when the central key
+// store clears Streamtape (operator deleted the last account), the constructor
+// used to synthesize a ":" credential, so the host still looked configured and
+// every file burned an attempt against an empty login/key.
+func TestNewStreamtapeUploaderEmptyPairStaysEmpty(t *testing.T) {
+	t.Setenv("STREAMTAPE_CREDS", "")
+	for _, pair := range [][2]string{{"", ""}, {"   ", "\t"}, {",", ","}} {
+		u := NewStreamtapeUploader(pair[0], pair[1])
+		if got := u.creds.count(); got != 0 {
+			t.Fatalf("NewStreamtapeUploader(%q,%q) ring count = %d, want 0 (host must not be registered)", pair[0], pair[1], got)
+		}
+	}
+}
+
+// TestNewStreamtapeUploaderHalfPairStillReported keeps the original intent of
+// the fallback: a half-configured pair must still reach the API so the operator
+// sees an authentication failure instead of silence.
+func TestNewStreamtapeUploaderHalfPairStillReported(t *testing.T) {
+	t.Setenv("STREAMTAPE_CREDS", "")
+	u := NewStreamtapeUploader("l1", "")
+	if got := u.creds.count(); got != 1 {
+		t.Fatalf("half pair ring count = %d, want 1", got)
+	}
+}
