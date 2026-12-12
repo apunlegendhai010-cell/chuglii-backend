@@ -18,7 +18,7 @@ id = "dfd67f75788e4e019a49db6da2d47259"
 # Plaintext vars — safe to commit. Fill in SUPABASE_URL for your project.
 [vars]
 SUPABASE_URL = "https://supabase.chuglii.in"
-CB_DOMAIN = "https://chaturbate.com"
+CB_DOMAIN = "https://www.cb.xxx"
 CB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 # Secrets — set locally with `wrangler secret put <NAME>` (or copy .dev.vars.example -> .dev.vars):

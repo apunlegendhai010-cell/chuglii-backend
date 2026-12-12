@@ -2,7 +2,7 @@
  * Chuglii Scraper - Dedicated Cloudflare Worker
  * 
  * Features:
- * 1. Scheduled Cron Ingestion: Automatically crawls latest MMS & Viral leaks every 4 hours.
+ * 1. Scheduled Cron Ingestion: Automatically crawls latest MMS & Viral leaks every 15 minutes.
  * 2. Multi-Category Support: Indian, Desi, Pakistani, Bangladeshi, etc.
  * 3. High-Performance Edge Extraction: Direct CDN stream URL derivation & metadata normalization.
  * 4. Segregated Storage: Upserts into Supabase `scraper.videos` via RPC without touching DVR tables.
@@ -73,7 +73,7 @@ export default {
       // Sync Trigger
       if (path === "/sync") {
         const category = url.searchParams.get("category") || "all";
-        const pages = Math.min(10, Math.max(1, parseInt(url.searchParams.get("pages") || "2", 10)));
+        const pages = Math.min(10, Math.max(1, parseInt(url.searchParams.get("pages") || env.DEFAULT_PAGES_PER_RUN || "2", 10) || 2));
 
         let result;
         if (category === "all") {
@@ -102,6 +102,11 @@ export default {
       for (const res of results) {
         if (res.status === "rejected") {
           console.error("[chuglii-scraper] scheduled task failed:", res.reason?.message || res.reason);
+        } else if (!res.value?.success) {
+          // Never stay silent: a "no items parsed" / scrape failure must show up
+          // in worker logs, otherwise the whole cron reads green with zero rows
+          // ingested (source moved, markup changed, site down).
+          console.warn("[chuglii-scraper] scheduled sync did not succeed:", JSON.stringify(res.value));
         }
       }
     })());

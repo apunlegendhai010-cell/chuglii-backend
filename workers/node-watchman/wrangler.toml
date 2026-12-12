@@ -2,6 +2,15 @@ name = "node-watchman"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
 
+# Account B (lendijhaatkebaal): nodes b-node-1..5. GITHUB_TOKEN_B secret holds
+# that account's PAT (repo+workflow). Without GITHUB_OWNER_B the code default
+# (lawdamariiiiii-debug) applies and B nodes are invisible to the watchman.
+[vars]
+GITHUB_OWNER_B = "lendijhaatkebaal"
+# Explicit override: B repos are named node-1..node-5 (not node-b-*), so the
+# built-in discovery pattern /^node-b-\d+$/ would never match them.
+NODE_REPOS_B = "node-1,node-2,node-3,node-4,node-5"
+
 # The GitHub Personal Access Token (classic with `repo` + `workflow` scopes)
 # used to read workflow runs and dispatch new ones.
 # Set via: wrangler secret put GITHUB_TOKEN

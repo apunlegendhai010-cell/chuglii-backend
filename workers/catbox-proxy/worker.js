@@ -18,6 +18,11 @@
 //   npx wrangler deploy
 //   (or set CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID and run the same)
 
+// Catbox thumb/preview uploads. The Go client only sends small thumbnails, so
+// a 32MB cap is far above legitimate use and prevents one huge (or unbounded)
+// multipart upload from exhausting Worker memory / CPU.
+const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+
 export default {
 	async fetch(request, env) {
 		if (request.method !== 'POST') {
@@ -31,6 +36,9 @@ export default {
 			const file = form.get('fileToUpload');
 			if (!file) {
 				return new Response('Missing fileToUpload', { status: 400 });
+			}
+			if (file.size && file.size > MAX_UPLOAD_BYTES) {
+				return new Response('File too large', { status: 413 });
 			}
 
 			// Rebuild the form for the upstream call. Forward the optional

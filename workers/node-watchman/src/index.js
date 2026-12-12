@@ -1,57 +1,92 @@
 /**
  * node-watchman — Cloudflare Worker
  * ---------------------------------------
- * Monitors GitHub Actions workflows across node-1..node-15 repos and
- * Supabase-Actions. Restarts any workflow that has been inactive/dead longer
- * than its grace period.
+ * Monitors GitHub Actions workflows across the node fleets in BOTH GitHub
+ * accounts (plus the account-A service repos) and restarts any workflow that
+ * has been inactive/dead longer than its grace period.
  *
- * Standalone worker: deliberately separate from workflow-watchman so the node
- * fleet keeps its own cron/token/dashboard and no other worker is disturbed.
+ * One worker, two tokens:
+ *   - account A: GITHUB_TOKEN      + GITHUB_OWNER   (default iamoxyg3nnn-cloud)
+ *   - account B: GITHUB_TOKEN_B    + GITHUB_OWNER_B (default lawdamariiiiii-debug)
+ *
+ * Node repos are discovered automatically from each account's PUBLIC repos:
+ *   account A matches node-N     (node-1, node-2, ...)
+ *   account B matches node-b-N   (node-b-1, node-b-2, ...)
+ * NODE_REPOS / NODE_REPOS_B can override discovery with a comma-separated list.
  *
  * Repo-specific behaviour:
- *   - node-1..node-15 (secure-rdp.yml):  20 min grace,  8 restarts / 24h max
+ *   - node fleet (secure-rdp.yml): 20 min grace, 8 restarts / 24h max
  *     (checked every 5th minute — long grace, no need for fast polls)
- *   - Supabase-Actions (supabase-host.yml): 1 min grace — 24/7 session chaining
+ *   - chuglii-supabase (supabase-host.yml): 1 min grace — 24/7 session chaining
  *     (fast-polled EVERY minute so the handoff gap stays ~1-2 min)
  */
 
-const OWNER = "iamoxyg3nnn-cloud";
+const DEFAULT_OWNER = "iamoxyg3nnn-cloud";
+const DEFAULT_OWNER_B = "lawdamariiiiii-debug";
+const NODE_GRACE_MS = 20 * 60 * 1000;
+
+// Only public repos are managed. The pattern keeps unrelated repos out.
+const NODE_REPO_PATTERNS = {
+  a: /^node-\d+$/,
+  b: /^node-b-\d+$/,
+};
+
+function parseList(value) {
+  return String(value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function nodeConfig(owner, repo) {
+  return {
+    owner,
+    repo,
+    workflow: "secure-rdp.yml",
+    branch: "main",
+    graceMs: NODE_GRACE_MS,
+    throttleMax: 8,
+  };
+}
 
 // ===== Per-repo configuration ================================================
-const REPO_CONFIGS = [
-  // Node fleet (1..5) — Go DVR recorders
-  { repo: "node-1",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
-  { repo: "node-2",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
-  { repo: "node-3",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
-  { repo: "node-4",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
-  { repo: "node-5",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
+// Service repos live in account A only. Node repos are added by buildConfigs().
+function serviceConfigs(env) {
+  if (String(env.MANAGE_SERVICES ?? "true").toLowerCase() === "false") return [];
+  if (!env.GITHUB_TOKEN) return [];
+  const owner = env.GITHUB_OWNER || DEFAULT_OWNER;
+  return [
+    // chuglii-supabase — 24/7 self-hosted Supabase for Chuglii.
+    // Sessions run ~5h05m then exit cleanly without internal crons or self-chaining.
+    // node-watchman is the primary intelligent autotrigger.
+    // It checks every 1 min (fastPoll), automatically purges/cancels duplicate queued runs,
+    // and starts the next session 30s after completion with ZERO queue delay.
+    {
+      owner,
+      token: env.GITHUB_TOKEN,
+      repo: "chuglii-supabase",
+      workflow: "supabase-host.yml",
+      branch: "master",
+      graceMs: 30 * 1000,
+      maxRunDurationMs: 5.5 * 3600 * 1000,
+      throttleMax: 15,
+      fastPoll: true,
+    },
 
-  // chuglii-supabase — 24/7 self-hosted Supabase for Chuglii.
-  // Sessions run ~5h05m then exit cleanly without internal crons or self-chaining.
-  // node-watchman is the primary intelligent autotrigger.
-  // It checks every 1 min (fastPoll), automatically purges/cancels duplicate queued runs,
-  // and starts the next session 30s after completion with ZERO queue delay.
-  {
-    repo: "chuglii-supabase",
-    workflow: "supabase-host.yml",
-    branch: "master",
-    graceMs: 30 * 1000,
-    maxRunDurationMs: 5.5 * 3600 * 1000,
-    throttleMax: 15,
-    fastPoll: true,
-  },
-
-  // chuglii-scraper — 24/7 Automated Multi-Site Video Scraper Fleet.
-  {
-    repo: "chuglii-scraper",
-    workflow: "scrapers-auto-sync.yml",
-    branch: "main",
-    graceMs: 60 * 1000,
-    maxRunDurationMs: 5.5 * 3600 * 1000,
-    throttleMax: 15,
-    fastPoll: true,
-  },
-];
+    // chuglii-scraper — 24/7 Automated Multi-Site Video Scraper Fleet.
+    {
+      owner,
+      token: env.GITHUB_TOKEN,
+      repo: "chuglii-scraper",
+      workflow: "scrapers-auto-sync.yml",
+      branch: "main",
+      graceMs: 60 * 1000,
+      maxRunDurationMs: 5.5 * 3600 * 1000,
+      throttleMax: 15,
+      fastPoll: true,
+    },
+  ];
+}
 
 const THROTTLE_WINDOW = 24 * 60 * 60 * 1000; // 24 hours
 const HEALTH_CHECK_RETRIES = 6;
@@ -296,7 +331,7 @@ function renderMetrics(repos) {
 async function evaluateRepo(config, headers) {
   const { repo, workflow, graceMs, throttleMax, maxRunDurationMs } = config;
   const resp = await ghFetch(
-    `https://api.github.com/repos/${OWNER}/${repo}/actions/workflows/${workflow}/runs?per_page=30`,
+    `https://api.github.com/repos/${config.owner}/${repo}/actions/workflows/${workflow}/runs?per_page=30`,
     headers
   );
   if (!resp.ok) throw new Error(`runs API: ${resp.status}`);
@@ -328,7 +363,7 @@ async function evaluateRepo(config, headers) {
       console.log(`[${repo}] Cancelling duplicate queued run ${q.id} while run ${inProgressRun.id} is in progress`);
       try {
         await ghFetch(
-          `https://api.github.com/repos/${OWNER}/${repo}/actions/runs/${q.id}/cancel`,
+          `https://api.github.com/repos/${config.owner}/${repo}/actions/runs/${q.id}/cancel`,
           headers,
           { method: "POST" }
         );
@@ -349,7 +384,7 @@ async function evaluateRepo(config, headers) {
       console.log(`[${repo}] Run ${inProgressRun.id} hung for ${fmtDuration(runDuration)} (> ${fmtDuration(maxAllowed)}), cancelling hung run`);
       try {
         await ghFetch(
-          `https://api.github.com/repos/${OWNER}/${repo}/actions/runs/${inProgressRun.id}/cancel`,
+          `https://api.github.com/repos/${config.owner}/${repo}/actions/runs/${inProgressRun.id}/cancel`,
           headers,
           { method: "POST" }
         );
@@ -372,7 +407,7 @@ async function evaluateRepo(config, headers) {
       console.log(`[${repo}] Run ${oldest.id} stuck in queue for ${fmtDuration(queueAge)}, cancelling to re-dispatch cleanly`);
       try {
         await ghFetch(
-          `https://api.github.com/repos/${OWNER}/${repo}/actions/runs/${oldest.id}/cancel`,
+          `https://api.github.com/repos/${config.owner}/${repo}/actions/runs/${oldest.id}/cancel`,
           headers,
           { method: "POST" }
         );
@@ -408,7 +443,7 @@ async function evaluateRepo(config, headers) {
     let isNewCommit = false;
     try {
       const commitResp = await ghFetch(
-        `https://api.github.com/repos/${OWNER}/${repo}/commits/${branch}`,
+        `https://api.github.com/repos/${config.owner}/${repo}/commits/${branch}`,
         headers
       );
       if (commitResp && commitResp.ok) {
@@ -440,18 +475,19 @@ async function evaluateRepo(config, headers) {
 
 async function executeRestart(config, state, headers, env) {
   const { repo, workflow, branch } = config;
+  const key = `${config.owner}/${repo}`;
   const now = Date.now();
-  if (now - (lastDispatchAt[repo] || 0) < DISPATCH_COOLDOWN_MS) {
-    console.log(`[${repo}] skipping dispatch (cooldown)`);
+  if (now - (lastDispatchAt[key] || 0) < DISPATCH_COOLDOWN_MS) {
+    console.log(`[${key}] skipping dispatch (cooldown)`);
     return;
   }
-  lastDispatchAt[repo] = now;
-  console.log(`[${repo}] restarting — ${state.reason}`);
+  lastDispatchAt[key] = now;
+  console.log(`[${key}] restarting — ${state.reason}`);
 
   const body = JSON.stringify({ ref: branch, inputs: { triggered_by: "workflow-watchman" } });
 
   const dispatchResp = await ghFetch(
-    `https://api.github.com/repos/${OWNER}/${repo}/actions/workflows/${workflow}/dispatches`,
+    `https://api.github.com/repos/${config.owner}/${repo}/actions/workflows/${workflow}/dispatches`,
     headers,
     { method: "POST", headers: { "Content-Type": "application/json" }, body }
   );
@@ -479,7 +515,7 @@ async function healthCheck(config, headers) {
   for (let i = 0; i < HEALTH_CHECK_RETRIES; i++) {
     await new Promise((r) => setTimeout(r, HEALTH_CHECK_INTERVAL));
     const resp = await ghFetch(
-      `https://api.github.com/repos/${OWNER}/${repo}/actions/workflows/${workflow}/runs?per_page=1`,
+      `https://api.github.com/repos/${config.owner}/${repo}/actions/workflows/${workflow}/runs?per_page=1`,
       headers
     );
     if (!resp.ok) continue;
@@ -500,16 +536,85 @@ async function healthCheck(config, headers) {
   return false;
 }
 
+// ===== Account discovery =====================================================
+// Node repos are discovered from each account's PUBLIC repo list. The cache
+// keeps the extra API calls down to one pair per 10 minutes; a freshly created
+// node repo is picked up automatically on the next refresh.
+const DISCOVERY_TTL_MS = 10 * 60 * 1000;
+let discoveryCache = { at: 0, configs: null };
+
+function accountList(env) {
+  const list = [];
+  if (env.GITHUB_TOKEN) {
+    list.push({
+      key: "a",
+      owner: env.GITHUB_OWNER || DEFAULT_OWNER,
+      token: env.GITHUB_TOKEN,
+      pattern: NODE_REPO_PATTERNS.a,
+    });
+  }
+  if (env.GITHUB_TOKEN_B) {
+    list.push({
+      key: "b",
+      owner: env.GITHUB_OWNER_B || DEFAULT_OWNER_B,
+      token: env.GITHUB_TOKEN_B,
+      pattern: NODE_REPO_PATTERNS.b,
+    });
+  }
+  return list;
+}
+
+async function discoverNodeRepos(account) {
+  const resp = await ghFetch(
+    `https://api.github.com/users/${account.owner}/repos?per_page=100&type=owner&sort=updated`,
+    ghHeaders(account.token)
+  );
+  if (!resp.ok) throw new Error(`repo discovery: ${resp.status}`);
+  const repos = await resp.json();
+  return repos
+    .filter((r) => !r.fork && r.visibility === "public" && account.pattern.test(r.name))
+    .map((r) => r.name);
+}
+
+async function buildConfigs(env) {
+  const now = Date.now();
+  if (discoveryCache.configs && now - discoveryCache.at < DISCOVERY_TTL_MS) {
+    return discoveryCache.configs;
+  }
+
+  const configs = serviceConfigs(env);
+  for (const account of accountList(env)) {
+    const overrideKey = account.key === "a" ? "NODE_REPOS" : "NODE_REPOS_B";
+    let repos = parseList(env[overrideKey]);
+    if (repos.length === 0) {
+      try {
+        repos = await discoverNodeRepos(account);
+      } catch (err) {
+        console.error(`[${account.owner}] discovery failed: ${err.message}`);
+        // Keep account A alive with its known fleet if the listing call fails.
+        repos = account.key === "a" ? ["node-1", "node-2", "node-3", "node-4", "node-5"] : [];
+      }
+    }
+    for (const repo of repos) {
+      configs.push({ ...nodeConfig(account.owner, repo), token: account.token });
+    }
+  }
+
+  const usable = configs.filter((c) => !!c.token);
+  discoveryCache = { at: now, configs: usable };
+  return usable;
+}
+
 async function fetchAllStatus(env) {
-  const token = env.GITHUB_TOKEN;
-  if (!token) return [];
-  const headers = ghHeaders(token);
-  const results = new Array(REPO_CONFIGS.length);
-  await runWithConcurrency(REPO_CONFIGS, 4, async (config, i) => {
+  const configs = await buildConfigs(env);
+  if (configs.length === 0) return [];
+  const results = new Array(configs.length);
+  await runWithConcurrency(configs, 4, async (config, i) => {
     try {
-      results[i] = await evaluateRepo(config, headers);
+      results[i] = await evaluateRepo(config, ghHeaders(config.token));
+      results[i].owner = config.owner;
     } catch {
-      results[i] = { name: config.repo, status: "error" };
+      results[i] = { name: config.repo, owner: config.owner, status: "error" };
     }
   });
   return results;
@@ -536,41 +641,42 @@ async function runWithConcurrency(configs, limit, fn) {
 
 export default {
   async scheduled(event, env, ctx) {
-    const token = env.GITHUB_TOKEN;
-    if (!token) {
-      console.error("GITHUB_TOKEN not set");
+    const configs = await buildConfigs(env);
+    if (configs.length === 0) {
+      console.error("No GitHub tokens configured (GITHUB_TOKEN / GITHUB_TOKEN_B)");
       return;
     }
-    const headers = ghHeaders(token);
     // Fast-poll gate: the cron fires every minute, but only repos flagged
     // fastPoll (supabase-actions) are checked on EVERY tick. The node repos
     // (20-min grace) only need checking every 5th minute, which keeps GitHub
     // rate-limit and free-plan CPU usage low while the 24/7 chain gets
     // ~1-minute detection of a dead session.
     const isNodeTick = Math.floor(Date.now() / 60000) % 5 === 0;
-    await runWithConcurrency(REPO_CONFIGS, 4, async (config) => {
+    await runWithConcurrency(configs, 4, async (config) => {
       if (!config.fastPoll && !isNodeTick) return;
+      const key = `${config.owner}/${config.repo}`;
+      const headers = ghHeaders(config.token);
       try {
         const state = await evaluateRepo(config, headers);
         if (state.needsRestart) {
           await executeRestart(config, state, headers, env);
         } else if (state.throttled) {
           const now = Date.now();
-          if (now - (lastErrorAt[config.repo] || 0) >= ERROR_NOTIFY_INTERVAL_MS) {
-            lastErrorAt[config.repo] = now;
+          if (now - (lastErrorAt[key] || 0) >= ERROR_NOTIFY_INTERVAL_MS) {
+            lastErrorAt[key] = now;
             await sendDiscordError(
               env,
-              config.repo,
+              key,
               `🚨 Fleet repo is DEAD & THROTTLED: ${state.reason}. Last run conclusion was ${state.lastConclusion || "unknown"}. Automatic restarts suspended until resolved.`
             );
           }
         }
       } catch (err) {
-        console.error(`[${config.repo}] error: ${err.message}`);
+        console.error(`[${key}] error: ${err.message}`);
         const now = Date.now();
-        if (now - (lastErrorAt[config.repo] || 0) >= ERROR_NOTIFY_INTERVAL_MS) {
-          lastErrorAt[config.repo] = now;
-          await sendDiscordError(env, config.repo, err.message);
+        if (now - (lastErrorAt[key] || 0) >= ERROR_NOTIFY_INTERVAL_MS) {
+          lastErrorAt[key] = now;
+          await sendDiscordError(env, key, err.message);
         }
       }
     });
@@ -592,16 +698,18 @@ export default {
     }
     // ---- Diagnostics (no cache): why each repo does/doesn't need a restart ----
     if (url.pathname === "/__diag") {
-      const token = env.GITHUB_TOKEN;
-      if (!token) return new Response(JSON.stringify({ error: "GITHUB_TOKEN not set" }), { status: 500 });
-      const headers = ghHeaders(token);
+      const configs = await buildConfigs(env);
+      if (configs.length === 0) {
+        return new Response(JSON.stringify({ error: "no GitHub tokens configured" }), { status: 500 });
+      }
       const out = [];
-      for (const cfg of REPO_CONFIGS) {
+      for (const cfg of configs) {
+        const headers = ghHeaders(cfg.token);
         try {
           const st = await evaluateRepo(cfg, headers);
-          out.push({ repo: cfg.repo, needsRestart: !!st.needsRestart, reason: st.reason || null, status: st.status, lastConclusion: st.lastConclusion, restarts: st.restarts, throttled: !!st.throttled });
+          out.push({ owner: cfg.owner, repo: cfg.repo, needsRestart: !!st.needsRestart, reason: st.reason || null, status: st.status, lastConclusion: st.lastConclusion, restarts: st.restarts, throttled: !!st.throttled });
         } catch (e) {
-          out.push({ repo: cfg.repo, error: e.message });
+          out.push({ owner: cfg.owner, repo: cfg.repo, error: e.message });
         }
       }
       return new Response(JSON.stringify({ now: new Date().toISOString(), configs: out }, null, 2), {
@@ -614,15 +722,16 @@ export default {
     if (url.pathname === "/__run") {
       if (!env.DASHBOARD_TOKEN) return new Response("__run disabled (set DASHBOARD_TOKEN)", { status: 403 });
       const repo = url.searchParams.get("repo");
-      const cfg = REPO_CONFIGS.find((c) => c.repo === repo);
+      const owner = url.searchParams.get("owner");
+      const configs = await buildConfigs(env);
+      const cfg = configs.find((c) => c.repo === repo && (!owner || c.owner === owner));
       if (!cfg) return new Response(JSON.stringify({ error: "unknown repo" }), { status: 400 });
-      const token = env.GITHUB_TOKEN;
-      const headers = ghHeaders(token);
+      const headers = ghHeaders(cfg.token);
       const skipHealth = url.searchParams.get("health") === "0";
       const st = await evaluateRepo(cfg, headers);
       const body = JSON.stringify({ ref: cfg.branch, inputs: { triggered_by: "workflow-watchman" } });
       const resp = await ghFetch(
-        `https://api.github.com/repos/${OWNER}/${cfg.repo}/actions/workflows/${cfg.workflow}/dispatches`,
+        `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/actions/workflows/${cfg.workflow}/dispatches`,
         headers,
         { method: "POST", headers: { "Content-Type": "application/json" }, body }
       );
@@ -630,7 +739,7 @@ export default {
       let health = null;
       if (resp.ok && !skipHealth) health = await healthCheck(cfg, headers);
       return new Response(
-        JSON.stringify({ repo, evaluate: st, dispatchStatus: resp.status, dispatchOk: resp.ok, dispatchBody: text.slice(0, 500), healthCheck: health }, null, 2),
+        JSON.stringify({ owner: cfg.owner, repo, evaluate: st, dispatchStatus: resp.status, dispatchOk: resp.ok, dispatchBody: text.slice(0, 500), healthCheck: health }, null, 2),
         { headers: { "Content-Type": "application/json" } }
       );
     }
