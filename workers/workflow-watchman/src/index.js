@@ -1,24 +1,30 @@
 /**
  * workflow-watchman — Cloudflare Worker
  * ---------------------------------------
- * Monitors GitHub Actions workflows across node-1..node-15 repos and
- * Supabase-Actions. Restarts any workflow that has been inactive/dead longer
- * than its grace period.
+ * Monitors GitHub Actions workflows and restarts any workflow that has been
+ * inactive/dead longer than its grace period.
  *
  * Repo-specific behaviour:
- *   - node-1..node-15 (secure-rdp.yml):  20 min grace,  8 restarts / 24h max
- *     (checked every 5th minute — long grace, no need for fast polls)
- *   - Supabase-Actions (supabase-host.yml): 1 min grace — 24/7 session chaining
- *     (fast-polled EVERY minute so the handoff gap stays ~1-2 min)
+ *   - node-1..node-15 (secure-rdp.yml): watched by node-watchman (20 min
+ *     grace, 8 restarts/24h) — NOT here, to avoid duplicate dispatches.
+ *   - chuglii-supabase / Supabase-Actions (supabase-host.yml): watched by
+ *     node-watchman (fastPoll) — NOT here. The legacy Supabase-Actions copy
+ *     was DISABLED 2026-12-13 after its sessions split the Cloudflare tunnel
+ *     brain with chuglii-supabase's (two runner VMs answering
+ *     supabase.chuglii.in concurrently).
+ * With no configs this worker idles; it is kept deployed as the designated
+ * slot for future workflow watching.
  */
 
 const OWNER = "iamoxyg3nnn-cloud";
 
 // ===== Per-repo configuration ================================================
 const REPO_CONFIGS = [
-  // chuglii-supabase — 24/7 self-hosted Supabase for Chuglii. Sessions run ~5h05m then stop;
-  // restart the moment one completes so the stack is up around the clock.
-  { repo: "chuglii-supabase", workflow: "supabase-host.yml", branch: "master", graceMs: 60 * 1000, throttleMax: 15, fastPoll: true },
+  // chuglii-supabase is intentionally NOT watched here: node-watchman also
+  // watches it (30s grace + duplicate-queue purge, fastPoll), and both workers
+  // dispatching the same repo produced duplicate queued runs 2 minutes apart
+  // (GitHub cancels the superseded queued one). One watcher only — see
+  // node-watchman/src/index.js.
 ];
 
 const THROTTLE_WINDOW = 24 * 60 * 60 * 1000; // 24 hours
