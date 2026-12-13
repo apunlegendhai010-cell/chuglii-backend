@@ -1,0 +1,13 @@
+name = "chuglii-thumb-warmer"
+main = "src/index.js"
+compatibility_date = "2025-01-15"
+
+
+[triggers]
+# Every 15 minutes: warm the edge cache for the newest catalog thumbnails so
+# first visitors never pay the slow origin hop to the image host.
+crons = ["*/15 * * * *"]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
