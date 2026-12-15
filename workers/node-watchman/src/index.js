@@ -21,8 +21,10 @@
  *     (fast-polled EVERY minute so the handoff gap stays ~1-2 min)
  */
 
-const DEFAULT_OWNER = "iamoxyg3nnn-cloud";
-const DEFAULT_OWNER_B = "lawdamariiiiii-debug";
+// No hardcoded owner or node list: the fleet comes from repo discovery
+// (public node-N repos per account) or the NODE_REPOS / NODE_REPOS_B env
+// overrides.  A hardcoded list went stale once already — the suspended
+// account-B fleet (b-node-1..5) kept being polled after it died (2026-12-15).
 const NODE_GRACE_MS = 20 * 60 * 1000;
 
 // Only public repos are managed. The pattern keeps unrelated repos out.
@@ -51,10 +53,21 @@ function nodeConfig(owner, repo) {
 
 // ===== Per-repo configuration ================================================
 // Service repos live in account A only. Node repos are added by buildConfigs().
+// The GitHub owner comes from config only — no code default.  A hardcoded
+// owner/node list went stale once already (the suspended account-B fleet kept
+// being polled after it died, 2026-12-15); a missing var should fail loudly
+// instead of silently watching an account that no longer exists.
+function requireOwner(env, label) {
+  if (!env.GITHUB_OWNER) {
+    throw new Error(`${label}: GITHUB_OWNER is not set — add it to wrangler.toml [vars]`);
+  }
+  return env.GITHUB_OWNER;
+}
+
 function serviceConfigs(env) {
   if (String(env.MANAGE_SERVICES ?? "true").toLowerCase() === "false") return [];
   if (!env.GITHUB_TOKEN) return [];
-  const owner = env.GITHUB_OWNER || DEFAULT_OWNER;
+  const owner = requireOwner(env, "serviceConfigs");
   return [
     // chuglii-supabase — 24/7 self-hosted Supabase for Chuglii.
     // Sessions run ~5h05m then exit cleanly without internal crons or self-chaining.
@@ -548,18 +561,22 @@ function accountList(env) {
   if (env.GITHUB_TOKEN) {
     list.push({
       key: "a",
-      owner: env.GITHUB_OWNER || DEFAULT_OWNER,
+      owner: requireOwner(env, "accountList[a]"),
       token: env.GITHUB_TOKEN,
       pattern: NODE_REPO_PATTERNS.a,
     });
   }
   if (env.GITHUB_TOKEN_B) {
-    list.push({
-      key: "b",
-      owner: env.GITHUB_OWNER_B || DEFAULT_OWNER_B,
-      token: env.GITHUB_TOKEN_B,
-      pattern: NODE_REPO_PATTERNS.b,
-    });
+    if (!env.GITHUB_OWNER_B) {
+      console.error("[account-b] GITHUB_TOKEN_B set without GITHUB_OWNER_B — skipping account B");
+    } else {
+      list.push({
+        key: "b",
+        owner: env.GITHUB_OWNER_B,
+        token: env.GITHUB_TOKEN_B,
+        pattern: NODE_REPO_PATTERNS.b,
+      });
+    }
   }
   return list;
 }
@@ -583,6 +600,7 @@ async function buildConfigs(env) {
   }
 
   const configs = serviceConfigs(env);
+  let discoveryFailed = false;
   for (const account of accountList(env)) {
     const overrideKey = account.key === "a" ? "NODE_REPOS" : "NODE_REPOS_B";
     let repos = parseList(env[overrideKey]);
@@ -591,13 +609,20 @@ async function buildConfigs(env) {
         repos = await discoverNodeRepos(account);
       } catch (err) {
         console.error(`[${account.owner}] discovery failed: ${err.message}`);
-        // Keep account A alive with its known fleet if the listing call fails.
-        repos = account.key === "a" ? ["node-1", "node-2", "node-3", "node-4", "node-5"] : [];
+        discoveryFailed = true;
       }
     }
     for (const repo of repos) {
       configs.push({ ...nodeConfig(account.owner, repo), token: account.token });
     }
+  }
+
+  // Discovery failed (GitHub API hiccup): keep serving the LAST KNOWN roster
+  // instead of going blind or guessing a hardcoded list — a hardcoded fallback
+  // went stale once already (it kept the suspended account-B fleet alive after
+  // the account died, 2026-12-15).
+  if (discoveryFailed && discoveryCache.configs && discoveryCache.configs.length > 0) {
+    return discoveryCache.configs;
   }
 
   const usable = configs.filter((c) => !!c.token);

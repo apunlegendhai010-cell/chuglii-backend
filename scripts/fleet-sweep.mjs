@@ -16,7 +16,8 @@
 //             channel_assignments, upload_journal) + problem summary.
 //   actions   GitHub Actions sweep across the node repos via the `gh` CLI
 //             (runs inventory, failing-run log tails, green-but-idle check,
-//             live state + retry-loop detection).
+//             live state + retry-loop detection).  The repo list is taken
+//             from the Supabase roster — never a hardcoded node list.
 //   uploads   per-node GET /api/uploads queue table
 //             ({active, pending, history, processing} counts per node).
 //
@@ -37,7 +38,6 @@ const flag = (name, dflt) => {
 const SECTIONS = (flag('sections', 'supabase,actions,uploads') || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
 const ORG = flag('org', process.env.FLEET_ORG || 'iamoxyg3nnn-cloud');
-const NODE_COUNT = parseInt(flag('nodes', process.env.FLEET_NODE_COUNT || '5'), 10);
 const SINCE = flag('since', new Date(Date.now() - 48 * 3600e3).toISOString());
 const OUT_PREFIX = flag('out', 'fleet-sweep');
 const exec = promisify(execFile);
@@ -341,11 +341,14 @@ const ghJson = async (args) => JSON.parse(await gh(args));
 // Repo list: prefer the live Supabase roster (the source of truth for which
 // nodes exist) and fall back to the node-1..N sweep.  The old hardcoded
 // `lawdachuss` / 18-node defaults went stale when the fleet moved to
-// `iamoxyg3nnn-cloud` node-1..5 — every actions probe 404'd (2026-12-15).
+// Repo list comes ONLY from the live Supabase roster — no hardcoded count or
+// fallback list.  A hardcoded list went stale twice now: 'lawdachuss'/18 repos
+// 404'd after the fleet moved to 'iamoxyg3nnn-cloud' node-1..5 (2026-12-15),
+// and account-B's suspended fleet kept a 5-node guess wrong in the other
+// direction.  If the roster has no node repos, the section says so instead of
+// probing names nothing registered.
 function rosterRepos() {
-  const ids = nodes.map((n) => String(n.node_id)).filter((id) => /^node-\d+$/.test(id)).sort();
-  if (ids.length) return ids;
-  return Array.from({ length: NODE_COUNT }, (_, i) => `node-${i + 1}`);
+  return nodes.map((n) => String(n.node_id)).filter((id) => /^node-\d+$/.test(id)).sort();
 }
 
 async function sectionActions() {

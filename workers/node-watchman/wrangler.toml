@@ -11,6 +11,7 @@ compatibility_date = "2025-04-01"
 #   NODE_REPOS_B   = "node-1,...,node-N"
 #   wrangler secret put GITHUB_TOKEN_B
 [vars]
+GITHUB_OWNER = "iamoxyg3nnn-cloud"
 
 # The GitHub Personal Access Token (classic with `repo` + `workflow` scopes)
 # used to read workflow runs and dispatch new ones.
