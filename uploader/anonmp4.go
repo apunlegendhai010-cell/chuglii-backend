@@ -201,19 +201,30 @@ func (u *AnonMP4Uploader) Upload(filePath string) (string, error) {
 	return u.UploadWithProgress(filePath, nil)
 }
 
-// isAnonMP4OriginDown reports whether the error is Cloudflare's HTTP 522
-// ("connection timed out" — the origin didn't answer the edge in time) at any
-// stage of the AnonMP4 flow: node assignment (the observed fleet site,
-// "anonmp4: node assignment: HTTP 522: error code: 522"), chunk upload, or
-// finalize — all three emit the same "HTTP %d: %s" shape.  Deliberately tight
-// on 522 alone: a 500/503/504 is a different failure class (server bug /
-// overload / edge timeout) and must never count toward the strike that
+// isAnonMP4OriginDown reports whether the error is a Cloudflare origin-down
+// class at any stage of the AnonMP4 flow: node assignment (the observed fleet
+// site, "anonmp4: node assignment: HTTP 522: error code: 522"), chunk upload,
+// or finalize — all three emit the same "HTTP %d: %s" shape.
+//
+// Covered codes, all "the origin never served us" classes where a same-run
+// retry against the same origin cannot help:
+//   - 522 connection timed out (origin didn't answer the edge in time)
+//   - 521 web server is down (origin actively refused the edge)
+//   - 525 SSL handshake failed (observed live 2026-12-15:
+//     "anonmp4: node assignment: HTTP 525: error code: 525" — the origin's
+//     TLS is broken; fleet-wide, every node sees it)
+//
+// Deliberately excludes 500/503/504: those can be transient server bugs /
+// overload / edge timeouts and must never count toward the strike that
 // disables the host for the rest of the UTC day.
 func isAnonMP4OriginDown(err error) bool {
 	if err == nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "http 522")
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "http 522") ||
+		strings.Contains(msg, "http 521") ||
+		strings.Contains(msg, "http 525")
 }
 
 // anonmp4522MaxStrikes is how many origin-522 observations in one UTC day
@@ -256,7 +267,7 @@ func recordAnonMP4OriginDown() (strikes int, disabled bool) {
 
 	if disabled {
 		nextMidnight := now.Truncate(24 * time.Hour).Add(24 * time.Hour)
-		disableHostFor("AnonMP4", time.Until(nextMidnight), "origin 522 (upstream outage)")
+		disableHostFor("AnonMP4", time.Until(nextMidnight), "origin outage (Cloudflare 521/522/525)")
 	}
 	return strikes, disabled
 }
@@ -312,7 +323,7 @@ func (u *AnonMP4Uploader) UploadWithProgress(filePath string, progress ProgressF
 		if isAnonMP4OriginDown(err) {
 			strikes, disabled := recordAnonMP4OriginDown()
 			if disabled {
-				log.Printf("ERROR [AnonMP4] origin 522 strike %d/%d — disabling AnonMP4 until next UTC midnight (upstream outage, fleet-wide)", strikes, anonmp4522MaxStrikes)
+				log.Printf("ERROR [AnonMP4] origin-down strike %d/%d — disabling AnonMP4 until next UTC midnight (upstream outage, fleet-wide)", strikes, anonmp4522MaxStrikes)
 				return "", err
 			}
 		}

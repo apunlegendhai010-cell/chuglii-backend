@@ -24,6 +24,11 @@ func TestAccountDisabledClassifier(t *testing.T) {
 		{"banned", errors.New("HTTP 403: account banned"), true},
 		{"suspended", errors.New("account suspended for abuse"), true},
 		{"locked", errors.New("could not authenticate user. The key pair may be invalid or your account may be locked"), true},
+		// host-side upload gates (observed live 2026-12-15): FileDitch closed
+		// uploads and Streamain's guest block hit every node per file until
+		// classified here — the fleet-wide 6h backoff is the correct reaction.
+		{"fileditch closed uploads", errors.New("fileditch: uploads closed (HTTP 403): forbidden"), true},
+		{"streamain guest block", errors.New(`upload chunks: post chunk 0 failed with status 403: {"type":"error","message":"Guest uploads are blocked until further notice"}`), true},
 		// file-level / transient rejections must NOT disable the account
 		{"too short", errors.New("0:0:0:video is too short"), false},
 		{"413 payload", errors.New("upload failed with status 413: 413 Payload Too Large"), false},

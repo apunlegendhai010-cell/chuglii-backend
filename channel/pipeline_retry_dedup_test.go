@@ -2,7 +2,6 @@ package channel
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,11 +91,16 @@ func TestEnqueueFileClaimedSkipsInFlightEarlyOut(t *testing.T) {
 	defer func() { server.Config = oldConfig }()
 	server.Config = &entity.Config{}
 
+	// Hermetic by design (same pattern as TestPipelineQueueRestartableAfterStop):
+	// the paths do not exist on disk, so the worker's pipeline fails fast at the
+	// existence checks ("file not found") and scheduleRetry drops a vanished
+	// file — no open handle, no network.  A real file here made the worker start
+	// a LIVE upload that outlived the test; the still-open handle then broke
+	// t.TempDir's RemoveAll cleanup ("being used by another process"), which
+	// failed the pre-session gate and aborted whole node sessions at random
+	// (observed live on node-2/node-4, 2026-12-15).
 	dir := t.TempDir()
 	path := filepath.Join(dir, "alice_2025-01-01_12-00-00.mp4")
-	if err := os.WriteFile(path, []byte("video"), 0o666); err != nil {
-		t.Fatalf("write: %v", err)
-	}
 
 	ch := &Channel{
 		Config:   &entity.ChannelConfig{Username: "alice"},
@@ -118,17 +122,30 @@ func TestEnqueueFileClaimedSkipsInFlightEarlyOut(t *testing.T) {
 	// The plain EnqueueFile must still treat a pre-marked file as a duplicate
 	// — the early-out is bypassed only by the claimed variant, so ordinary
 	// callers keep their dedup protection.
-	MarkUploadInFlight(filepath.Join(dir, "alice_2025-01-02_13-00-00.mp4"))
-	pq.EnqueueFile(filepath.Join(dir, "alice_2025-01-02_13-00-00.mp4"))
+	second := filepath.Join(dir, "alice_2025-01-02_13-00-00.mp4")
+	MarkUploadInFlight(second)
+	pq.EnqueueFile(second)
 	if got := pq.EnqueuedCount(); got != 1 {
 		t.Fatalf("EnqueueFile with pre-marked file: expected 1 accepted pipeline total (dedup active), got %d", got)
 	}
+
+	// Join the workers before TempDir cleanup so nothing can race the removal.
+	pq.Stop()
 }
 
 // TestPipelineQueueDedup verifies that EnqueueFile drops a duplicate when a
-// pipeline for the same file hash is already queued.  Without this guard, two
-// pipelines for one file would race on the same upload journal and double-add
-// to UploadWg.
+// pipeline for the same file is already queued or in flight.  Without this
+// guard, two pipelines for one file would race on the same upload journal and
+// double-add to UploadWg.
+//
+// Hermetic by design (same pattern as TestPipelineQueueRestartableAfterStop):
+// the path does not exist on disk, so the worker's pipeline fails fast at the
+// existence checks and scheduleRetry drops a vanished file — no open handle,
+// no network.  A real file here made the worker start a LIVE upload that
+// outlived the test; the still-open handle broke t.TempDir's RemoveAll cleanup
+// ("being used by another process"), which failed the pre-session gate on the
+// nodes and aborted whole sessions at random (observed live on node-2/node-4,
+// 2026-12-15).
 func TestPipelineQueueDedup(t *testing.T) {
 	oldConfig := server.Config
 	defer func() { server.Config = oldConfig }()
@@ -136,9 +153,6 @@ func TestPipelineQueueDedup(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "alice_2025-01-01_12-00-00.mp4")
-	if err := os.WriteFile(path, []byte("video"), 0o666); err != nil {
-		t.Fatalf("write: %v", err)
-	}
 
 	ch := &Channel{
 		Config:   &entity.ChannelConfig{Username: "alice"},
@@ -151,9 +165,24 @@ func TestPipelineQueueDedup(t *testing.T) {
 	// monotonic accepted-counter rather than len(pipelines), because workers
 	// may already have dequeued the first pipeline for processing.
 	pq.EnqueueFile(path)
+
+	if got := pq.EnqueuedCount(); got != 1 {
+		t.Fatalf("expected 1 accepted pipeline after first enqueue, got %d", got)
+	}
+
+	// Production guarantees a queued/in-flight pipeline holds the in-flight
+	// marker from enqueue until its processing finishes.  The worker can fail
+	// this vanished-file pipeline faster than the next statement runs, so
+	// re-assert the marker before the duplicate attempt — the exact condition
+	// the dedup guard exists for — instead of racing the worker's speed.
+	MarkUploadInFlight(path)
+	t.Cleanup(func() { MarkUploadDone(path) })
 	pq.EnqueueFile(path)
 
 	if got := pq.EnqueuedCount(); got != 1 {
 		t.Fatalf("expected 1 accepted pipeline after duplicate enqueue, got %d", got)
 	}
+
+	// Join the workers before TempDir cleanup so nothing can race the removal.
+	pq.Stop()
 }

@@ -176,6 +176,51 @@ func TestFileDitchUploadsClosed403FailsFast(t *testing.T) {
 	}
 }
 
+// TestFileDitchBare403ForbiddenFailsFast pins the 2026-12-15 live shape: a
+// bare "forbidden" 403 body (no "closed" wording) must still classify as the
+// blocked-upload gate — fatal, single attempt — instead of falling through as
+// a generic retryable error that burned the full attempt budget per file.
+func TestFileDitchBare403ForbiddenFailsFast(t *testing.T) {
+	var mu sync.Mutex
+	var putCalls int
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		putCalls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`forbidden`))
+	}))
+	defer ts.Close()
+
+	oldBase := fileDitchUploadBase
+	fileDitchUploadBase = ts.URL + "/upload.php"
+	defer func() { fileDitchUploadBase = oldBase }()
+
+	tmpDir := t.TempDir()
+	videoPath := filepath.Join(tmpDir, "blocked.mp4")
+	if err := os.WriteFile(videoPath, []byte("never-sent"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewFileDitchUploader()
+	u.client = ts.Client()
+
+	_, err := u.Upload(videoPath)
+	if err == nil {
+		t.Fatal("expected an error for a 403-blocked upload")
+	}
+	if !strings.Contains(err.Error(), "uploads closed") {
+		t.Errorf("expected the blocked-upload classification, got: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if putCalls != 1 {
+		t.Errorf("a 403-blocked upload must not be retried, got %d attempts", putCalls)
+	}
+}
+
 func TestFileDitchOversizeRejected(t *testing.T) {
 	oldMax := fileDitchMaxSize
 	fileDitchMaxSize = 8

@@ -199,18 +199,19 @@ func fileDitchStatusError(statusCode int, body []byte) error {
 	if json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
 		detail = strings.TrimSpace(parsed.Error)
 	}
-	err := fmt.Errorf("fileditch: upload failed with status %d: %s", statusCode, detail)
 	if statusCode == http.StatusForbidden {
-		// FileDitch answers 403 with its own JSON when uploads are closed
-		// ("Uploads closed until further notice"). Make that unmistakable in
-		// logs and treat it as fatal for this attempt — it will not resolve
-		// by retrying within the same run.
-		low := strings.ToLower(detail)
-		if strings.Contains(low, "closed") || detail == "" {
-			return fmt.Errorf("fileditch: uploads closed (HTTP 403): %s", detail)
-		}
+		// Any 403 from the anonymous endpoint is a blocked-upload gate, and it
+		// will not resolve by retrying within the same run.  The observed live
+		// shapes: the host's own JSON "Uploads closed until further notice"
+		// (site-wide closure) and a bare "forbidden" body (uploads blocked for
+		// us specifically — IP/UA class).  Previously only the "closed" wording
+		// was classified, so the "forbidden" shape fell through as a generic
+		// retryable error and every file burned its full attempt budget against
+		// a host that had already said no (observed fleet-wide in the
+		// 2026-12-15 tunnel/log audit).
+		return fmt.Errorf("fileditch: uploads closed (HTTP 403): %s", detail)
 	}
-	return err
+	return fmt.Errorf("fileditch: upload failed with status %d: %s", statusCode, detail)
 }
 
 // isFileDitchFatal reports whether the error is a closed/blocked upload gate

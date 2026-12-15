@@ -14,9 +14,11 @@ import (
 // origin ("error code: 522" = the origin never responded to the edge in time).
 const anonmp4522Body = `error code: 522`
 
-// TestAnonMP4OriginDownClassifier pins the C2 matcher to the 522 class only —
-// a 500/503/504 or a local file error must never count toward the strike that
-// disables the host for the rest of the UTC day.
+// TestAnonMP4OriginDownClassifier pins the C2 matcher to the origin-down
+// classes (522/521/525) only — a 500/503/504 or a local file error must never
+// count toward the strike that disables the host for the rest of the UTC day.
+// 525 (SSL handshake failed between the edge and the origin) was observed live
+// fleet-wide on 2026-12-15 and previously fell through as retryable.
 func TestAnonMP4OriginDownClassifier(t *testing.T) {
 	cases := []struct {
 		name string
@@ -26,6 +28,8 @@ func TestAnonMP4OriginDownClassifier(t *testing.T) {
 		{"live node-assignment shape", fmt.Errorf("anonmp4: node assignment: HTTP 522: %s", anonmp4522Body), true},
 		{"522 from the chunk stage", fmt.Errorf("anonmp4: chunk upload: HTTP 522: %s", anonmp4522Body), true},
 		{"522 from finalize", fmt.Errorf("anonmp4: fetch video info: HTTP 522: %s", anonmp4522Body), true},
+		{"live 525 node assignment (2026-12-15)", fmt.Errorf("anonmp4: node assignment: HTTP 525: error code: 525"), true},
+		{"521 web server down", fmt.Errorf("anonmp4: node assignment: HTTP 521: error code: 521"), true},
 		{"HTTP 500", fmt.Errorf("anonmp4: node assignment: HTTP 500: internal server error"), false},
 		{"HTTP 503", fmt.Errorf("anonmp4: node assignment: HTTP 503: service unavailable"), false},
 		{"HTTP 504", fmt.Errorf("anonmp4: node assignment: HTTP 504: gateway timeout"), false},

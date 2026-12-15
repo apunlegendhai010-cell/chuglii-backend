@@ -36,8 +36,8 @@ const flag = (name, dflt) => {
 };
 const SECTIONS = (flag('sections', 'supabase,actions,uploads') || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
-const ORG = flag('org', process.env.FLEET_ORG || 'lawdachuss');
-const NODE_COUNT = parseInt(flag('nodes', process.env.FLEET_NODE_COUNT || '18'), 10);
+const ORG = flag('org', process.env.FLEET_ORG || 'iamoxyg3nnn-cloud');
+const NODE_COUNT = parseInt(flag('nodes', process.env.FLEET_NODE_COUNT || '5'), 10);
 const SINCE = flag('since', new Date(Date.now() - 48 * 3600e3).toISOString());
 const OUT_PREFIX = flag('out', 'fleet-sweep');
 const exec = promisify(execFile);
@@ -338,9 +338,18 @@ async function gh(args, opts = {}) {
   return stdout;
 }
 const ghJson = async (args) => JSON.parse(await gh(args));
-const REPOS = Array.from({ length: NODE_COUNT }, (_, i) => `node-${i + 1}`);
+// Repo list: prefer the live Supabase roster (the source of truth for which
+// nodes exist) and fall back to the node-1..N sweep.  The old hardcoded
+// `lawdachuss` / 18-node defaults went stale when the fleet moved to
+// `iamoxyg3nnn-cloud` node-1..5 — every actions probe 404'd (2026-12-15).
+function rosterRepos() {
+  const ids = nodes.map((n) => String(n.node_id)).filter((id) => /^node-\d+$/.test(id)).sort();
+  if (ids.length) return ids;
+  return Array.from({ length: NODE_COUNT }, (_, i) => `node-${i + 1}`);
+}
 
 async function sectionActions() {
+  const REPOS = rosterRepos();
   out(`\nACTIONS SWEEP ${ORG} repos=${REPOS.length} since=${SINCE}`);
   out('='.repeat(78));
 
@@ -448,7 +457,10 @@ out('='.repeat(78));
 let uploadsResult = null;
 let fatal = false;
 try {
-  if (SECTIONS.some((s) => s !== 'actions')) await loadRoster();
+  // The actions section now derives its repo list from the roster too, so
+  // load it whenever the Supabase credentials are available (actions-only
+  // runs without .env fall back to the node-1..N default sweep).
+  if (env.SUPABASE_URL && env.SUPABASE_API_KEY) await loadRoster();
   if (SECTIONS.includes('supabase')) await sectionSupabase();
   if (SECTIONS.includes('uploads')) uploadsResult = await sectionUploads();
   if (SECTIONS.includes('actions')) await sectionActions();
