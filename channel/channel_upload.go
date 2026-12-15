@@ -40,6 +40,10 @@ func embedURLFromLink(host, link string) string {
 			return "https://dood.to/e/" + code
 		}
 		return link
+	case "PeeStream":
+		// The uploader already returns the canonical iframe player
+		// (https://peeplayer.com/e/<code>), so pass it through unchanged.
+		return link
 	case "Upload18", "upload18":
 		code := link[strings.LastIndex(link, "/")+1:]
 		if code != "" {
