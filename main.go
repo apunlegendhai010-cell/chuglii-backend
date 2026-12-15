@@ -436,6 +436,12 @@ func main() {
 				EnvVars: []string{"CATBOX_PROXY_URL"},
 				Value:   "",
 			},
+			&cli.StringFlag{
+				Name:    "streamain-proxy-url",
+				Usage:   "Relay Worker base URL (with key path) for Streamain upload POSTs (avoids the datacenter-IP guest block)",
+				EnvVars: []string{"STREAMAIN_PROXY_URL"},
+				Value:   "",
+			},
 			&cli.IntFlag{
 				Name:    "upload-max-concurrent",
 				Usage:   "Maximum number of video files uploading at once (0 = auto, VM-sized)",

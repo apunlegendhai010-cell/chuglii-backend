@@ -11,7 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
+
+	"github.com/teacat/chaturbate-dvr/server"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -32,6 +35,20 @@ var (
 	streamainBaseURL   = "https://streamain.com"
 	streamainPagePath  = "/en"
 	streamainUploadURL = "https://streamain.com/upload"
+
+	// streamainProxyBase is the base of the relay Worker that carries the
+	// chunk POST when configured (".../<relay-key>"); empty = direct uploads.
+	// Streamain 403s guest uploads by source address ("Guest uploads are
+	// blocked for this address") — verified live 2026-12-15: the same chunk
+	// POST succeeds from a residential IP and from the streamain-proxy
+	// Cloudflare Worker's egress, and 403s from the GitHub Actions runners'
+	// datacenter IPs.  The relay forwards the POST verbatim to
+	// https://streamain.com/upload, so the client only re-points the target
+	// and attaches the session cookies explicitly (the cookie jar is keyed by
+	// host and would not attach Streamain cookies to the relay's host).
+	// The page/CSRF fetch stays DIRECT: it is not blocked and must keep using
+	// the client's own session.
+	streamainProxyBase = ""
 )
 
 // streamainChunkSize mirrors the shipped client exactly (chunkSize: "10485760").
@@ -59,6 +76,9 @@ type StreamainUploader struct {
 
 // NewStreamainUploader creates a new anonymous Streamain uploader instance.
 func NewStreamainUploader() *StreamainUploader {
+	if server.Config != nil {
+		streamainProxyBase = strings.TrimSpace(server.Config.StreamainProxyURL)
+	}
 	jar, _ := cookiejar.New(nil)
 	return &StreamainUploader{
 		client: &http.Client{
@@ -256,6 +276,13 @@ func (u *StreamainUploader) postChunkWithRetry(
 	chunk []byte,
 	csrf string,
 ) (string, error) {
+	// Target: the relay Worker when configured, else Streamain directly.
+	target := streamainUploadURL
+	relay := false
+	if base := strings.TrimRight(streamainProxyBase, "/"); base != "" {
+		target = base + "/upload"
+		relay = true
+	}
 	var lastErr error
 	for attempt := 1; attempt <= streamainChunkRetries; attempt++ {
 		body := &bytes.Buffer{}
@@ -281,7 +308,7 @@ func (u *StreamainUploader) postChunkWithRetry(
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), streamainChunkTimeout)
-		req, err := http.NewRequestWithContext(ctx, "POST", streamainUploadURL, body)
+		req, err := http.NewRequestWithContext(ctx, "POST", target, body)
 		if err != nil {
 			cancel()
 			return "", fmt.Errorf("create chunk %d request: %w", chunkIndex, err)
@@ -290,6 +317,18 @@ func (u *StreamainUploader) postChunkWithRetry(
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", defaultUserAgent)
 		req.Header.Set("X-CSRF-TOKEN", csrf)
+		if relay {
+			// The cookie jar keys cookies by host, so a POST to the relay's host
+			// would go out without the Streamain session — the 419 "CSRF token
+			// mismatch" class.  Attach the session cookies explicitly.
+			if cookies := u.client.Jar.Cookies(streamainCookieURL()); len(cookies) > 0 {
+				parts := make([]string, 0, len(cookies))
+				for _, c := range cookies {
+					parts = append(parts, c.Name+"="+c.Value)
+				}
+				req.Header.Set("Cookie", strings.Join(parts, "; "))
+			}
+		}
 
 		resp, err := u.client.Do(req)
 		if err != nil {
@@ -341,4 +380,10 @@ func (u *StreamainUploader) postChunkWithRetry(
 		}
 	}
 	return "", lastErr
+}
+
+// streamainCookieURL is the URL identity the Streamain session cookies are
+// stored under in the cookie jar (the jar is keyed by host).
+func streamainCookieURL() *url.URL {
+	return &url.URL{Scheme: "https", Host: "streamain.com", Path: "/"}
 }

@@ -231,17 +231,18 @@ type Config struct {
 	DiskCriticalPercent     int // auto-delete oldest recordings when disk exceeds this (0 = disabled, default 90)
 	MaxLocalAgeDays         int // delete local files older than N days if uploaded (0 = disabled)
 
-	VoeSXAPIKey     string
-	StreamtapeLogin string
-	StreamtapeKey   string
-	MixdropEmail    string
-	MixdropToken    string
-	LuluStreamKey   string
-	DoodStreamKey   string
-	Upload18Key     string
-	DroploadKey     string
-	FileHostKey     string
-	CatboxProxyURL  string
+	VoeSXAPIKey       string
+	StreamtapeLogin   string
+	StreamtapeKey     string
+	MixdropEmail      string
+	MixdropToken      string
+	LuluStreamKey     string
+	DoodStreamKey     string
+	Upload18Key       string
+	DroploadKey       string
+	FileHostKey       string
+	CatboxProxyURL    string
+	StreamainProxyURL string
 
 	// DisabledUploadHosts lists upload hosts that must never be attempted this
 	// run (e.g. permanent/size-cap failures), regardless of whether their API

@@ -1,0 +1,14 @@
+name = "streamain-proxy"
+main = "worker.js"
+compatibility_date = "2024-01-01"
+workers_dev = true
+
+[vars]
+# No [vars] secrets here: RELAY_KEY is a wrangler secret (workers/streamain-proxy
+# relay-key.txt holds the local copy; it is the path segment the fleet's
+# STREAMAIN_PROXY_URL must contain). Deploy with:
+#   npx wrangler secret put RELAY_KEY   (value from relay-key.txt)
+
+[observability]
+enabled = true
+head_sampling_rate = 1

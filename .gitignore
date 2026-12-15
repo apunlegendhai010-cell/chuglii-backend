@@ -128,3 +128,4 @@ manager/upload-complete.flag
 *.flag
 tunnel-url.txt
 
+relay-key.txt NOT ignored

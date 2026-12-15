@@ -511,6 +511,7 @@ func New(c *cli.Context) (*entity.Config, error) {
 		DisabledUploadHosts:     splitCommaList(c.String("disabled-upload-hosts")),
 		AnonMP4ViewBase:         strings.TrimSpace(c.String("anonmp4-view-base")),
 		CatboxProxyURL:          c.String("catbox-proxy-url"),
+		StreamainProxyURL:       c.String("streamain-proxy-url"),
 		UploadMaxConcurrent:     c.Int("upload-max-concurrent"),
 		UploadHostConcurrency:   c.Int("upload-host-concurrency"),
 		PipelineWorkers:         c.Int("pipeline-workers"),
