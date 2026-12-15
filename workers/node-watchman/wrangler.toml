@@ -2,14 +2,15 @@ name = "node-watchman"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
 
-# Account B (lendijhaatkebaal): nodes b-node-1..5. GITHUB_TOKEN_B secret holds
-# that account's PAT (repo+workflow). Without GITHUB_OWNER_B the code default
-# (lawdamariiiiii-debug) applies and B nodes are invisible to the watchman.
+# Account B (lendijhaatkebaal) is GONE: the GitHub account was suspended
+# (2026-12-15; user API 404, b-node-* last uploaded 2026-12-13). Its vars and
+# the GITHUB_TOKEN_B secret were removed — until then the watchman polled five
+# dead repos every minute and logged runs-API 403s for each. If a replacement
+# account ever comes back, re-add here (docs/SECOND_GITHUB_ACCOUNT_PLAN.md):
+#   GITHUB_OWNER_B = "<owner>"
+#   NODE_REPOS_B   = "node-1,...,node-N"
+#   wrangler secret put GITHUB_TOKEN_B
 [vars]
-GITHUB_OWNER_B = "lendijhaatkebaal"
-# Explicit override: B repos are named node-1..node-5 (not node-b-*), so the
-# built-in discovery pattern /^node-b-\d+$/ would never match them.
-NODE_REPOS_B = "node-1,node-2,node-3,node-4,node-5"
 
 # The GitHub Personal Access Token (classic with `repo` + `workflow` scopes)
 # used to read workflow runs and dispatch new ones.
