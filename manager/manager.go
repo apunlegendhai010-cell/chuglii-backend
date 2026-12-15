@@ -341,8 +341,10 @@ func (m *Manager) LoadConfig() error {
 				// fleet happily keeps recording, so it is checked, logged and
 				// alerted on this tick instead of being discovered later.
 				server.CheckUploadLinkWritePath()
+				server.CheckNotificationSystem()
 				server.ReconcileMissingUploadLinks()
 				server.CleanupOldLogs(server.Config.LogRetentionDays)
+				server.PruneOldNotifications(server.NotificationRetentionDays)
 				// Drop preview_images rows whose recording is long gone; they can
 				// never be displayed or repaired, and nothing else removes them
 				// (the table's cascade never fires for a NULL recording_id).
@@ -473,7 +475,9 @@ func (m *Manager) LoadPooledConfig() error {
 				m.ScanThumbnails()
 				server.SyncRecordingsThumbnails()
 				server.CheckUploadLinkWritePath()
+				server.CheckNotificationSystem()
 				server.CleanupOldLogs(server.Config.LogRetentionDays)
+				server.PruneOldNotifications(server.NotificationRetentionDays)
 				server.CleanupOrphanedPreviewImages()
 			}
 		}()

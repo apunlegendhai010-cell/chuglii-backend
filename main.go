@@ -787,6 +787,12 @@ func start(c *cli.Context) error {
 	server.LinkPathWriteAlert = notifier.Notify
 	server.LinkPathWriteRecovered = notifier.Default.ResetCooldown
 
+	// Same wiring for the notification-system canary (schema drift and a missing
+	// upload → notification trigger are invisible otherwise: uploads and the UI
+	// keep working while notifications are silently never created).
+	server.NotificationHealthAlert = notifier.Notify
+	server.NotificationHealthRecovered = notifier.Default.ResetCooldown
+
 	// An alert with nowhere to go is just a log line, and the upload-link write
 	// path is exactly the kind of failure that needs to leave the node.  Say so
 	// once at startup rather than assuming someone configured ntfy/Discord.

@@ -1541,6 +1541,27 @@ func (c *Client) rpcN(name string, params interface{}, result interface{}, maxRe
 	return lastErr
 }
 
+// NotificationSystemHealth calls public.notification_system_health() and returns
+// its JSON report. Added by migration 20261204000000; an older database answers
+// 404 (the function is absent), which callers treat as "unknown", not fatal.
+func (c *Client) NotificationSystemHealth() (map[string]interface{}, error) {
+	var report map[string]interface{}
+	if err := c.rpcN("notification_system_health", struct{}{}, &report, 1); err != nil {
+		return nil, err
+	}
+	return report, nil
+}
+
+// PruneOldNotifications deletes notifications older than days via
+// public.prune_old_notifications() and returns how many rows were removed.
+func (c *Client) PruneOldNotifications(days int) (int, error) {
+	var deleted int
+	if err := c.rpcN("prune_old_notifications", map[string]interface{}{"p_days": days}, &deleted, 2); err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
 // GetUploadLinks retrieves all upload links for a recording
 func (c *Client) GetUploadLinks(recordingID string) ([]UploadLink, error) {
 	var links []UploadLink

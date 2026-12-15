@@ -20,6 +20,9 @@ const (
 	// KeyUploadLinkWriteFailure is the database rejecting upload_links writes, so
 	// no recording can be marked as uploaded at all (see server/write_path_check.go).
 	KeyUploadLinkWriteFailure = "upload_link_write_failure"
+	// KeyNotificationHealth is a degraded in-app notification system (schema drift
+	// or a missing upload trigger, see server/notification_health.go).
+	KeyNotificationHealth = "notification_system_health"
 )
 
 // KeyHostNeedsKey builds the cooldown key for upload-host account-level
