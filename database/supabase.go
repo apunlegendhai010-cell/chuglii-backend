@@ -1982,6 +1982,42 @@ func (c *Client) GetJournalSuccessWithLinksFor(filenames []string) ([]UploadJour
 	return entries, nil
 }
 
+// GetRecentRecordings returns up to limit recordings, newest first — the
+// processor node's (node-6) scan window for finding recordings that lack an
+// archive-tier master copy.
+func (c *Client) GetRecentRecordings(limit int) ([]Recording, error) {
+	var recs []Recording
+	path := fmt.Sprintf("/recordings?select=id,filename,filesize,embed_url,created_at&order=created_at.desc&limit=%d", limit)
+	if err := c.get(path, &recs); err != nil {
+		return nil, fmt.Errorf("recent recordings: %w", err)
+	}
+	return recs, nil
+}
+
+// GetJournalMasterSuccessesFor retrieves the successful archive-tier
+// (master) journal entries for exactly the given filenames — the set the
+// processor diffs against its recording scan to build the re-master queue.
+func (c *Client) GetJournalMasterSuccessesFor(filenames []string) ([]UploadJournal, error) {
+	entries := make([]UploadJournal, 0, len(filenames))
+	// Mirrors uploader.MasterHosts (literal — importing the uploader here
+	// would drag its key-dependent init paths into every database test).
+	hostIn := joinEscaped([]string{"Uploadg", "Origrid", "Hxfile"})
+	for start := 0; start < len(filenames); start += releaseBatchSize {
+		end := start + releaseBatchSize
+		if end > len(filenames) {
+			end = len(filenames)
+		}
+		var page []UploadJournal
+		path := "/upload_journal?select=filename,host,status&status=eq.success&host=in.(" +
+			hostIn + ")&filename=in.(" + joinEscaped(filenames[start:end]) + ")"
+		if err := c.get(path, &page); err != nil {
+			return nil, fmt.Errorf("master journal lookup batch %d: %w", start/releaseBatchSize+1, err)
+		}
+		entries = append(entries, page...)
+	}
+	return entries, nil
+}
+
 // RecordingsWithoutUploadLinks returns the filenames of every recording that has
 // no upload link at all, via the recordings_without_upload_links() SQL function
 // (migration 20260923000000).
