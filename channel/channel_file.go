@@ -1271,6 +1271,29 @@ func CleanupOrphanedFiles() {
 				continue
 			}
 
+			// A zero-byte main video is unrecoverable garbage: the recorder
+			// creates the output file the moment an attempt starts, so an attempt
+			// that dies before its first segment (wedged HLS poll, session cut
+			// right after connect) leaves the file at 0 bytes.  There is nothing
+			// to recover — no upload can succeed ("empty file cannot be
+			// uploaded"), no thumbnail or merge has any source — so keeping it
+			// only litters the node and pollutes /api/orphans forever (observed
+			// live 2026-12-15: 50+ zero-byte files per node, re-created every
+			// retry cycle by channels stuck in the stalled/expired loop).  The
+			// activeRecs, in-flight and settle guards above already excluded
+			// every file a live flow may still be writing; whatever is left at
+			// 0 bytes past the settle window is deletable.  cleanupLocked deletes
+			// the empty file on a graceful close, and the stuck-recording
+			// watchdog reaps the CURRENT open file — this closes the last gap:
+			// files a retry cycle already abandoned.
+			if st, serr := os.Stat(info.path); serr == nil && st.Size() == 0 {
+				recoveryLogf(info.name, "recovery: deleting zero-byte orphan (recording attempt died before writing any data)")
+				if rmErr := os.Remove(info.path); rmErr == nil {
+					DeleteSidecarFiles(info.path)
+				}
+				continue
+			}
+
 			// Skip files that were already fully uploaded AND have their
 			// thumbnail: content is safe in the cloud, so drop the local copy.
 			// If the thumbnail is missing, KEEP the file so ScanThumbnails can
