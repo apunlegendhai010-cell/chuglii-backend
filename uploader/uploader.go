@@ -110,6 +110,7 @@ type MultiHostUploader struct {
 	mixdrop       *MixdropUploader
 	lulustream    *LuluStreamUploader
 	doodstream    *DoodStreamUploader
+	peestream     *PeeStreamUploader
 	upload18      *Upload18Uploader
 	dropload      *DroploadUploader
 	filehost      *FileHostUploader
@@ -473,6 +474,12 @@ func (m *MultiHostUploader) initHosts() {
 		if m.doodstream != nil && m.doodstream.keys.count() > 0 && !isGloballyDisabled("DoodStream") {
 			m.hosts["DoodStream"] = m.doodstream.UploadWithProgress
 		}
+		// PeeStream: unlimited storage, 20 GB/file, never deletes for
+		// inactivity (their FAQ), adult content allowed. Key comes from the
+		// PEESTREAM_API_KEY env (see NewPeeStreamUploader).
+		if m.peestream != nil && m.peestream.keys.count() > 0 && !isGloballyDisabled("PeeStream") {
+			m.hosts["PeeStream"] = m.peestream.UploadWithProgress
+		}
 		if m.upload18 != nil && m.upload18.keys.count() > 0 && !isGloballyDisabled("Upload18") {
 			m.hosts["Upload18"] = m.upload18.UploadWithProgress
 		}
@@ -513,6 +520,7 @@ func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEm
 		mixdrop:    NewMixdropUploader(mixdropEmail, mixdropToken),
 		lulustream: NewLuluStreamUploader(luluStreamKey),
 		doodstream: NewDoodStreamUploader(doodStreamKey),
+		peestream:  NewPeeStreamUploader(),
 		upload18:   NewUpload18Uploader(upload18Key),
 		dropload:   NewDroploadUploader(droploadKey),
 		filehost:   NewFileHostUploader(fileHostKey),

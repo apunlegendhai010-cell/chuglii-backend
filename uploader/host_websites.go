@@ -21,6 +21,7 @@ var hostWebsites = map[string]string{
 	"Mixdrop":    "https://mixdrop.co",
 	"LuluStream": "https://lulustream.com",
 	"DoodStream": "https://doodstream.com",
+	"PeeStream":  "https://peestream.com",
 	"Upload18":   "https://upload18.to",
 	"Dropload":   "https://dropload.co",
 	"FileHost":   "https://filehost.net",

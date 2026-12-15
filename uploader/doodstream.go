@@ -59,6 +59,8 @@ func NewDoodStreamUploader(apiKey string) *DoodStreamUploader {
 // doodStreamInt accepts both numeric and quoted status values. DoodStream's
 // docs show numeric statuses, but its rate-limit response uses "429" as a
 // string; without this a decoding error would hide the real API verdict.
+// PeeStream (same SibSoft API family, verified live 2026-12-15) answers some
+// endpoints with "status":"OK" instead of a number - treat "OK" as 200.
 type doodStreamInt int
 
 func (n *doodStreamInt) UnmarshalJSON(b []byte) error {
@@ -66,6 +68,10 @@ func (n *doodStreamInt) UnmarshalJSON(b []byte) error {
 	s = strings.Trim(s, `"`)
 	if s == "" || s == "null" {
 		*n = 0
+		return nil
+	}
+	if strings.EqualFold(s, "ok") {
+		*n = 200
 		return nil
 	}
 	v, err := strconv.Atoi(s)

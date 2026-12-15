@@ -463,6 +463,8 @@ if (-not [string]::IsNullOrWhiteSpace($env:MINI_ENV)) {
     # uploader" blocks). Also carry the userhash so previews are permanent.
     if (-not [string]::IsNullOrWhiteSpace($env:CATBOX_PROXY_URL)) {
       if ($ev -match '(?m)^CATBOX_PROXY_URL=') { $ev = $ev -replace '(?m)^CATBOX_PROXY_URL=.*$', "CATBOX_PROXY_URL=$env:CATBOX_PROXY_URL" } else { $ev = $ev.TrimEnd("`r","`n") + "`nCATBOX_PROXY_URL=$env:CATBOX_PROXY_URL`n" } }
+    if (-not [string]::IsNullOrWhiteSpace($env:PEESTREAM_API_KEY)) {
+      if ($ev -match '(?m)^PEESTREAM_API_KEY=') { $ev = $ev -replace '(?m)^PEESTREAM_API_KEY=.*$', "PEESTREAM_API_KEY=$env:PEESTREAM_API_KEY" } else { $ev = $ev.TrimEnd("`r","`n") + "`nPEESTREAM_API_KEY=$env:PEESTREAM_API_KEY`n" } }
     if (-not [string]::IsNullOrWhiteSpace($env:STREAMAIN_PROXY_URL)) {
       if ($ev -match '(?m)^STREAMAIN_PROXY_URL=') { $ev = $ev -replace '(?m)^STREAMAIN_PROXY_URL=.*$', "STREAMAIN_PROXY_URL=$env:STREAMAIN_PROXY_URL" } else { $ev = $ev.TrimEnd("`r","`n") + "`nSTREAMAIN_PROXY_URL=$env:STREAMAIN_PROXY_URL`n" } }
     if (-not [string]::IsNullOrWhiteSpace($env:CATBOX_USERHASH)) {
