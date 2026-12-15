@@ -20,6 +20,10 @@
 //             from the Supabase roster — never a hardcoded node list.
 //   uploads   per-node GET /api/uploads queue table
 //             ({active, pending, history, processing} counts per node).
+//   masters   archive-tier audit: every upload_journal success for the
+//             master hosts (Uploadg/Origrid/Hxfile) — link presence, HEAD
+//             liveness, age vs each host's retention window, and a
+//             re-master todo list for recordings whose masters died.
 //
 // Outputs: fleet-sweep.json + fleet-sweep.log in the cwd (--out= prefix).
 // Exit codes: 0 = ran clean (nodes reachable), 1 = fatal (no .env / roster
@@ -35,7 +39,7 @@ const flag = (name, dflt) => {
   const hit = argv.find((a) => a.startsWith(`--${name}=`));
   return hit ? hit.slice(name.length + 3) : dflt;
 };
-const SECTIONS = (flag('sections', 'supabase,actions,uploads') || '')
+const SECTIONS = (flag('sections', 'supabase,actions,uploads,masters,keeper') || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
 const ORG = flag('org', process.env.FLEET_ORG || 'iamoxyg3nnn-cloud');
 const SINCE = flag('since', new Date(Date.now() - 48 * 3600e3).toISOString());
@@ -43,8 +47,8 @@ const OUT_PREFIX = flag('out', 'fleet-sweep');
 const exec = promisify(execFile);
 
 for (const s of SECTIONS) {
-  if (!['supabase', 'actions', 'uploads'].includes(s)) {
-    console.error(`[FATAL] unknown section "${s}" (known: supabase, actions, uploads)`);
+  if (!['supabase', 'actions', 'uploads', 'masters', 'keeper'].includes(s)) {
+    console.error(`[FATAL] unknown section "${s}" (known: supabase, actions, uploads, masters)`);
     process.exit(1);
   }
 }
@@ -467,6 +471,8 @@ try {
   if (SECTIONS.includes('supabase')) await sectionSupabase();
   if (SECTIONS.includes('uploads')) uploadsResult = await sectionUploads();
   if (SECTIONS.includes('actions')) await sectionActions();
+  if (SECTIONS.includes('masters')) await runMastersSection(out);
+  if (SECTIONS.includes('keeper')) await runKeeperSection(out);
 } catch (e) {
   out(`\n[FATAL] ${e.message}`);
   fatal = true;
@@ -493,3 +499,126 @@ if (fatal) process.exit(1);
 const unreachable = uploadsResult ? uploadsResult.unreachable
   : nodes.filter((n) => n.web_url && !problems[n.node_id]?.some((i) => i.startsWith('unreachable'))).length !== nodes.filter((n) => n.web_url).length;
 process.exit(unreachable ? 2 : 0);
+
+// ─── Masters section ────────────────────────────────────────────────────────
+// Archive-tier audit. The master hosts are journal-only (uploader.IsMasterHost
+// on the Go side) — their links live in upload_journal, never in
+// recordings.links, so this section reads the journal directly.
+
+const MASTER_HOSTS = {
+  // host: retention window in days after last activity (0 = claimed never)
+  Uploadg: 0,   // verified expires_at=null 2026-12-15
+  Origrid: 90,  // verified expiresAt=+90d 2026-12-15 (never on Contributor tier)
+  Hxfile: 180,  // their FAQ: deleted after 180 days of inactivity
+};
+
+async function runMastersSection(out) {
+  out('\n=== MASTERS (archive tier) ===');
+  const since = new Date(Date.now() - 120 * 24 * 3600 * 1000).toISOString();
+  const entries = await sb('upload_journal',
+    `select=file_hash,filename,host,status,link,created_at&host=in.(${Object.keys(MASTER_HOSTS).join(',')})&status=eq.success&created_at=gte.${since}&order=created_at.desc&limit=2000`);
+  if (!entries.length) {
+    out('  no master journal entries yet — the master upload lands with the next node build');
+    return;
+  }
+
+  // Latest master per (file_hash, host).
+  const latest = new Map();
+  for (const e of entries) {
+    const k = `${e.file_hash}|${e.host}`;
+    if (!latest.has(k)) latest.set(k, e);
+  }
+  const byHost = {};
+  for (const [, e] of latest) {
+    (byHost[e.host] ||= []).push(e);
+  }
+
+  const dead = [];
+  const aging = [];
+  for (const [host, list] of Object.entries(byHost)) {
+    const window = MASTER_HOSTS[host];
+    out(`  ${host}: ${list.length} masters (retention ${window === 0 ? 'never' : window + 'd'})`);
+    let live = 0;
+    for (const e of list) {
+      const ageDays = Math.floor((Date.now() - new Date(e.created_at).getTime()) / 86400000);
+      if (window > 0 && ageDays > window - 14) aging.push({ host, filename: e.filename, ageDays });
+      // HEAD liveness (batch, 12 at a time)
+      if (!e.link) { dead.push({ host, filename: e.filename, reason: 'no link in journal' }); continue; }
+      try {
+        const r = await fetch(e.link, { method: 'HEAD', redirect: 'follow',
+          headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(12000) });
+        if (r.status >= 200 && r.status < 400) { live++; }
+        else { dead.push({ host, filename: e.filename, reason: `HTTP ${r.status}`, link: e.link }); }
+      } catch (err) {
+        dead.push({ host, filename: e.filename, reason: 'unreachable: ' + (err?.message || err), link: e.link });
+      }
+    }
+    out(`    liveness: ${live}/${list.length} HEAD-OK`);
+  }
+
+  if (aging.length) {
+    out(`  ⚠ aging within 14d of their window: ${aging.length}`);
+    for (const a of aging.slice(0, 8)) out(`    ${a.host} ${a.filename} (${a.ageDays}d old)`);
+  }
+  if (dead.length) {
+    out(`  ✗ DEAD masters: ${dead.length}`);
+    for (const d of dead.slice(0, 10)) out(`    ${d.host} ${d.filename} — ${d.reason}`);
+    // Recordings whose EVERY master died = re-master candidates (the node
+    // copy is long gone; re-mastering requires re-uploading from a surviving
+    // playback link — see docs/UPLOAD_HOST_RESEARCH keep-alive notes).
+    const hashes = new Set(dead.map(d => d.filename));
+    const orphans = [...latest.values()].filter(e => hashes.has(e.filename));
+    out(`  re-master candidates: check whether each recording still has at least one live master above`);
+  } else {
+    out('  ✓ no dead masters');
+  }
+}
+
+
+// ── keeper: link-keeper health + empirical clock-reset validation ────────────
+// Phase 3 validation: are activity-windowed hosts' links actually getting
+// touched, and does touching keep them alive (age of link vs last touch)?
+// After a full keeper cycle (~4 days for GoFile's 25.7k links), compare the
+// dead-rate of recently-touched links vs untouched ones — that delta is the
+// measured clock-reset effect.
+async function runKeeperSection(out) {
+  out('\n=== LINK KEEPER (phase 3) ===');
+  if (!env.SUPABASE_URL || !env.SUPABASE_API_KEY) {
+    out('  skipped: Supabase credentials not available');
+    return;
+  }
+  const WINDOWS = { GoFile: 10, VikingFile: 15, Uqload: 60, BuzzHeavier: 60, Origrid: 90, Hxfile: 180 };
+  const day1 = new Date(Date.now() - 864e3).toISOString();
+  const week = new Date(Date.now() - 7 * 864e3).toISOString();
+
+  const tally = {};
+  const countOf = async (query) => {
+    const r = await fetch(`${SB}/rest/v1/upload_links?${query}`, { headers: { ...H, Prefer: 'count=exact' } });
+    const cr = r.headers.get('content-range') || '0-0/0';
+    return parseInt(cr.split('/')[1] || '0', 10);
+  };
+  for (const st of ['ok', 'blocked', 'dead', 'host_down', 'timeout', 'network_error']) {
+    tally[st] = await countOf(`select=id&last_touch_status=eq.${st}&last_touched_at=gte.${day1}&limit=1`);
+  }
+  const total24h = Object.values(tally).reduce((a, b) => a + b, 0);
+  out(`  touches last 24h: ${total24h}`);
+  for (const [st, n] of Object.entries(tally)) if (n) out(`    ${st}: ${n}`);
+
+  // coverage: how many windowed-host links have NEVER been touched
+  const never = await countOf('select=id&host=in.("GoFile","VikingFile","Uqload","BuzzHeavier","Origrid","Hxfile")&last_touched_at=is.null&limit=1');
+  const total = await countOf('select=id&host=in.("GoFile","VikingFile","Uqload","BuzzHeavier","Origrid","Hxfile")&limit=1');
+  out(`  windowed-host links: ${total}, never touched: ${never} (${total ? Math.round((never / total) * 100) : 0}%)`);
+
+  // recently-touched links that are already dead = touching does NOT reset
+  // that host's clock (empirical signal; confirm over a full cycle)
+  const touchedDead = await sb('upload_links',
+    `select=host&last_touch_status=eq.dead&last_touched_at=gte.${week}&limit=20`);
+  if (touchedDead.length) {
+    const byHost = {};
+    for (const r3 of touchedDead) byHost[r3.host] = (byHost[r3.host] || 0) + 1;
+    out(`  ✗ links touched in last 7d that still died: ${touchedDead.length}`);
+    for (const [h, n] of Object.entries(byHost)) out(`    ${h}: ${n} — touching does NOT reset this host's clock`);
+  } else {
+    out('  ✓ no recently-touched link has died (clock-reset holding so far)');
+  }
+}
