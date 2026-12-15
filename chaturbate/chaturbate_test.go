@@ -356,3 +356,71 @@ func TestWatchSegmentsRefreshesOnForbidden(t *testing.T) {
 		t.Fatalf("handler called %d times, want >= 4 (init + 3 segments; 403 must not finalise the recording)", got)
 	}
 }
+
+// TestPickPlaylist4KExactMatch pins the 4K path: when a room's master offers
+// a 2160p variant and the channel targets 2160p (the fleet default), the
+// picker MUST take the 4K variant, not fall back to 1080p.
+func TestPickPlaylist4KExactMatch(t *testing.T) {
+	t.Parallel()
+	master := &m3u8.MasterPlaylist{
+		Variants: []*m3u8.Variant{
+			{URI: "chunklist_1080_60.m3u8", VariantParams: m3u8.VariantParams{Resolution: "1920x1080", FrameRate: 60}},
+			{URI: "chunklist_2160_30.m3u8", VariantParams: m3u8.VariantParams{Resolution: "3840x2160", FrameRate: 30}},
+			{URI: "chunklist_720_30.m3u8", VariantParams: m3u8.VariantParams{Resolution: "1280x720", FrameRate: 30}},
+		},
+	}
+	pl, err := PickPlaylist(master, "https://example.com/master.m3u8", 2160, 60)
+	if err != nil {
+		t.Fatalf("PickPlaylist() error = %v", err)
+	}
+	if got, want := pl.PlaylistURL, "https://example.com/chunklist_2160_30.m3u8"; got != want {
+		t.Fatalf("PlaylistURL = %q, want the 4K (2160p) variant", got)
+	}
+}
+
+// TestPickPlaylistFramerateFallbackDeterministic pins the deterministic
+// framerate fallback: when the chosen resolution only exists at 30fps and the
+// target is 60fps, the picker must pick 30 — not a random map-order entry.
+func TestPickPlaylistFramerateFallbackDeterministic(t *testing.T) {
+	t.Parallel()
+	master := &m3u8.MasterPlaylist{
+		Variants: []*m3u8.Variant{
+			{URI: "chunklist_2160_30.m3u8", VariantParams: m3u8.VariantParams{Resolution: "3840x2160", FrameRate: 30}},
+			{URI: "chunklist_1080_30.m3u8", VariantParams: m3u8.VariantParams{Resolution: "1920x1080", FrameRate: 30}},
+			{URI: "chunklist_1080_60.m3u8", VariantParams: m3u8.VariantParams{Resolution: "1920x1080", FrameRate: 60}},
+		},
+	}
+	for i := 0; i < 20; i++ {
+		pl, err := PickPlaylist(master, "https://example.com/master.m3u8", 2160, 60)
+		if err != nil {
+			t.Fatalf("PickPlaylist() error = %v", err)
+		}
+		if got, want := pl.PlaylistURL, "https://example.com/chunklist_2160_30.m3u8"; got != want {
+			t.Fatalf("attempt %d: PlaylistURL = %q, want the 2160p@30 variant", i+1, got)
+		}
+		if pl.Framerate != 30 {
+			t.Fatalf("attempt %d: Framerate = %d, want 30", i+1, pl.Framerate)
+		}
+	}
+}
+
+// TestPickPlaylistOnlyHigherVariantsAvailable pins the never-fail fallback:
+// if the target is BELOW every offered variant (e.g. target 1080 but the room
+// only offers 2160), the picker must take the lowest available variant rather
+// than erroring the whole session away.
+func TestPickPlaylistOnlyHigherVariantsAvailable(t *testing.T) {
+	t.Parallel()
+	master := &m3u8.MasterPlaylist{
+		Variants: []*m3u8.Variant{
+			{URI: "chunklist_2160_30.m3u8", VariantParams: m3u8.VariantParams{Resolution: "3840x2160", FrameRate: 30}},
+			{URI: "chunklist_1440_30.m3u8", VariantParams: m3u8.VariantParams{Resolution: "2560x1440", FrameRate: 30}},
+		},
+	}
+	pl, err := PickPlaylist(master, "https://example.com/master.m3u8", 1080, 60)
+	if err != nil {
+		t.Fatalf("PickPlaylist() error = %v (must fall back, not fail)", err)
+	}
+	if got, want := pl.PlaylistURL, "https://example.com/chunklist_1440_30.m3u8"; got != want {
+		t.Fatalf("PlaylistURL = %q, want the lowest-above-target (1440p) variant", got)
+	}
+}

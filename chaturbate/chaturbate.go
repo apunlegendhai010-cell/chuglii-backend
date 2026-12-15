@@ -578,17 +578,29 @@ func PickPlaylist(masterPlaylist *m3u8.MasterPlaylist, baseURL string, resolutio
 		resolutions[width].Framerate[framerateVal] = v.URI
 	}
 
-	// Find exact match for requested resolution
+	// Find exact match for requested resolution.  The map is keyed by the
+	// variant's HEIGHT ("1920x1080" → key 1080), so a 4K room offers key 2160
+	// and an exact match is found whenever the source really streams 4K.
 	variant, exists := resolutions[resolution]
 	if !exists {
-		// Filter resolutions below the requested resolution
+		// No exact match: prefer the highest resolution BELOW the target
+		// (never upscale), which is what a 2160p target against a 1080p-max
+		// ladder does.  If every available variant is ABOVE the target (e.g.
+		// target 1080 but the room only offers 2160), fall back to the LOWEST
+		// available one — recording something is always better than failing
+		// the whole session with "resolution not found".
 		candidates := lo.Filter(lo.Values(resolutions), func(r *Resolution, _ int) bool {
 			return r.Width < resolution
 		})
-		// Pick the highest resolution among the candidates
-		variant = lo.MaxBy(candidates, func(a, b *Resolution) bool {
-			return a.Width > b.Width
-		})
+		if len(candidates) > 0 {
+			variant = lo.MaxBy(candidates, func(a, b *Resolution) bool {
+				return a.Width > b.Width
+			})
+		} else {
+			variant = lo.MinBy(lo.Values(resolutions), func(a, b *Resolution) bool {
+				return a.Width < b.Width
+			})
+		}
 	}
 	if variant == nil {
 		return nil, fmt.Errorf("resolution not found")
@@ -598,13 +610,19 @@ func PickPlaylist(masterPlaylist *m3u8.MasterPlaylist, baseURL string, resolutio
 		finalResolution = variant.Width
 		finalFramerate  = framerate
 	)
-	// Select the desired framerate, or fallback to the first available framerate
+	// Select the desired framerate.  Fallback must be DETERMINISTIC: the map
+	// below is keyed 30/60 and a plain range over it picks a random entry when
+	// both exist and the requested one doesn't (Go map order).  Prefer the
+	// highest available framerate — motion quality is what viewers notice.
 	playlistURL, exists := variant.Framerate[framerate]
 	if !exists {
+		bestFR := 0
 		for fr, u := range variant.Framerate {
-			playlistURL = u
-			finalFramerate = fr
-			break
+			if fr > bestFR || bestFR == 0 {
+				bestFR = fr
+				playlistURL = u
+				finalFramerate = fr
+			}
 		}
 	}
 
