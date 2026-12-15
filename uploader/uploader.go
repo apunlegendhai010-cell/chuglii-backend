@@ -88,6 +88,29 @@ func multipartStreamWithProgress(fields map[string]string, fileField, filePath, 
 	return body, totalLen, contentType, file, nil
 }
 
+// multipartBuffer builds a complete multipart body from in-memory file bytes
+// (used for chunked uploads where each chunk is a small in-memory buffer).
+// Returns the body reader and the multipart content-type.
+func multipartBuffer(fields map[string]string, fileField, fileName string, fileBytes []byte, buf *bytes.Buffer) (io.Reader, string, error) {
+	mw := multipart.NewWriter(buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			return nil, "", fmt.Errorf("write field %s: %w", k, err)
+		}
+	}
+	part, err := mw.CreateFormFile(fileField, fileName)
+	if err != nil {
+		return nil, "", fmt.Errorf("create form file: %w", err)
+	}
+	if _, err := part.Write(fileBytes); err != nil {
+		return nil, "", fmt.Errorf("write file bytes: %w", err)
+	}
+	if err := mw.Close(); err != nil {
+		return nil, "", fmt.Errorf("close multipart writer: %w", err)
+	}
+	return bytes.NewReader(buf.Bytes()), mw.FormDataContentType(), nil
+}
+
 // Logger is the interface for logging upload events.
 // The channel package implements this with ch.Info/ch.Error.
 type Logger interface {
@@ -111,6 +134,9 @@ type MultiHostUploader struct {
 	lulustream    *LuluStreamUploader
 	doodstream    *DoodStreamUploader
 	peestream     *PeeStreamUploader
+	vidara        *VidaraUploader
+	uqload        *UqloadUploader
+	asiastream    *AsiaStreamUploader
 	upload18      *Upload18Uploader
 	dropload      *DroploadUploader
 	filehost      *FileHostUploader
@@ -480,6 +506,23 @@ func (m *MultiHostUploader) initHosts() {
 		if m.peestream != nil && m.peestream.keys.count() > 0 && !isGloballyDisabled("PeeStream") {
 			m.hosts["PeeStream"] = m.peestream.UploadWithProgress
 		}
+		// Vidara: never deletes inactive files ("No. We do not delete inactive
+		// files." — their FAQ), unlimited storage, adult allowed. Key from the
+		// VIDARA_API_KEY env.
+		if m.vidara != nil && m.vidara.keys.count() > 0 && !isGloballyDisabled("Vidara") {
+			m.hosts["Vidara"] = m.vidara.UploadWithProgress
+		}
+		// Uqload: redundancy host — free accounts delete after 60 days without
+		// views, so never rely on it as the only copy. Key from UQLOAD_API_KEY.
+		if m.uqload != nil && m.uqload.keys.count() > 0 && !isGloballyDisabled("Uqload") {
+			m.hosts["Uqload"] = m.uqload.UploadWithProgress
+		}
+		// AsiaStream: new host (Nov 2026) promising lifetime retention and 18+
+		// friendliness — redundancy host until it has a track record. Key from
+		// ASIASTREAM_API_KEY.
+		if m.asiastream != nil && m.asiastream.keys.count() > 0 && !isGloballyDisabled("AsiaStream") {
+			m.hosts["AsiaStream"] = m.asiastream.UploadWithProgress
+		}
 		if m.upload18 != nil && m.upload18.keys.count() > 0 && !isGloballyDisabled("Upload18") {
 			m.hosts["Upload18"] = m.upload18.UploadWithProgress
 		}
@@ -521,6 +564,9 @@ func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEm
 		lulustream: NewLuluStreamUploader(luluStreamKey),
 		doodstream: NewDoodStreamUploader(doodStreamKey),
 		peestream:  NewPeeStreamUploader(),
+		vidara:     NewVidaraUploader(),
+		uqload:     NewUqloadUploader(),
+		asiastream: NewAsiaStreamUploader(),
 		upload18:   NewUpload18Uploader(upload18Key),
 		dropload:   NewDroploadUploader(droploadKey),
 		filehost:   NewFileHostUploader(fileHostKey),

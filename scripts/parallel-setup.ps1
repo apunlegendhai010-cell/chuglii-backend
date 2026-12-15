@@ -465,6 +465,12 @@ if (-not [string]::IsNullOrWhiteSpace($env:MINI_ENV)) {
       if ($ev -match '(?m)^CATBOX_PROXY_URL=') { $ev = $ev -replace '(?m)^CATBOX_PROXY_URL=.*$', "CATBOX_PROXY_URL=$env:CATBOX_PROXY_URL" } else { $ev = $ev.TrimEnd("`r","`n") + "`nCATBOX_PROXY_URL=$env:CATBOX_PROXY_URL`n" } }
     if (-not [string]::IsNullOrWhiteSpace($env:PEESTREAM_API_KEY)) {
       if ($ev -match '(?m)^PEESTREAM_API_KEY=') { $ev = $ev -replace '(?m)^PEESTREAM_API_KEY=.*$', "PEESTREAM_API_KEY=$env:PEESTREAM_API_KEY" } else { $ev = $ev.TrimEnd("`r","`n") + "`nPEESTREAM_API_KEY=$env:PEESTREAM_API_KEY`n" } }
+    if (-not [string]::IsNullOrWhiteSpace($env:VIDARA_API_KEY)) {
+      if ($ev -match '(?m)^VIDARA_API_KEY=') { $ev = $ev -replace '(?m)^VIDARA_API_KEY=.*$', "VIDARA_API_KEY=$env:VIDARA_API_KEY" } else { $ev = $ev.TrimEnd("`r","`n") + "`nVIDARA_API_KEY=$env:VIDARA_API_KEY`n" } }
+    if (-not [string]::IsNullOrWhiteSpace($env:UQLOAD_API_KEY)) {
+      if ($ev -match '(?m)^UQLOAD_API_KEY=') { $ev = $ev -replace '(?m)^UQLOAD_API_KEY=.*$', "UQLOAD_API_KEY=$env:UQLOAD_API_KEY" } else { $ev = $ev.TrimEnd("`r","`n") + "`nUQLOAD_API_KEY=$env:UQLOAD_API_KEY`n" } }
+    if (-not [string]::IsNullOrWhiteSpace($env:ASIASTREAM_API_KEY)) {
+      if ($ev -match '(?m)^ASIASTREAM_API_KEY=') { $ev = $ev -replace '(?m)^ASIASTREAM_API_KEY=.*$', "ASIASTREAM_API_KEY=$env:ASIASTREAM_API_KEY" } else { $ev = $ev.TrimEnd("`r","`n") + "`nASIASTREAM_API_KEY=$env:ASIASTREAM_API_KEY`n" } }
     if (-not [string]::IsNullOrWhiteSpace($env:STREAMAIN_PROXY_URL)) {
       if ($ev -match '(?m)^STREAMAIN_PROXY_URL=') { $ev = $ev -replace '(?m)^STREAMAIN_PROXY_URL=.*$', "STREAMAIN_PROXY_URL=$env:STREAMAIN_PROXY_URL" } else { $ev = $ev.TrimEnd("`r","`n") + "`nSTREAMAIN_PROXY_URL=$env:STREAMAIN_PROXY_URL`n" } }
     if (-not [string]::IsNullOrWhiteSpace($env:CATBOX_USERHASH)) {

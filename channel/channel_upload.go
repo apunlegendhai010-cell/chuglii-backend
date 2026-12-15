@@ -44,6 +44,18 @@ func embedURLFromLink(host, link string) string {
 		// The uploader already returns the canonical iframe player
 		// (https://peeplayer.com/e/<code>), so pass it through unchanged.
 		return link
+	case "Vidara":
+		// Vidara's upload response carries the finished embed URL directly
+		// (https://vidara.to/e/<code>) — pass it through unchanged.
+		return link
+	case "Uqload":
+		// The uploader returns https://uqload.vc/embed-<code>.html, the
+		// iframe-capable player page.
+		return link
+	case "AsiaStream":
+		// The uploader already returns the canonical iframe player
+		// (https://streamasia.live/e/<code>), so pass it through unchanged.
+		return link
 	case "Upload18", "upload18":
 		code := link[strings.LastIndex(link, "/")+1:]
 		if code != "" {

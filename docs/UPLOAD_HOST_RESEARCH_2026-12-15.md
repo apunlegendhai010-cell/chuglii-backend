@@ -226,8 +226,30 @@ probing of every candidate domain (HTTP liveness, API surface, retention + adult
 | Host | Retention | Adult | API | Status |
 |---|---|---|---|---|
 | PeeStream | never deletes | yes | DoodStream-style | **live in fleet** |
-| **Vidara.so** | never deletes | yes | KawaaS-style (`api.vidara.so/v1`) | **implement next** |
-| AsiaStreampro | claims never | yes | REST Bearer | watch-list (new host) |
+| **Vidara.so** | never deletes | yes | KawaaS-style (`api.vidara.so/v1`) | **live in fleet** (`VIDARA_API_KEY`; new accounts: 400 files/day, ramps to 800) |
+| AsiaStreampro | claims never | yes | SibSoft-style on main domain (`/api/*`, key param; the blog's `api.asiastream.net`+Bearer is stale) | **live in fleet** (`ASIASTREAM_API_KEY`; watch-list host — new, unproven) |
+| Uqload.vc | 60d free / never premium | yes (`file_adult=1`) | SibSoft-style (`/api/*`) | **live in fleet** (`UQLOAD_API_KEY`; redundancy only — 60-day inactivity deletion on free) |
 | ZoPlayer/GUpload | no expiry for active | NSFW only | JSON (gated) | invite-only |
-| Uqload.vc | 60d free / never premium | yes | yes | paid fallback |
 | AnonMP4 | never (anon, 50 GB!) | legal adult | keyless | origin down (525) |
+
+### Implementation notes (2026-12-15, evening)
+
+All three keys were validated live before implementation:
+- **Vidara**: `user/info`, `upload/server` and a real upload all answered; upload
+  response carries the finished embed URL directly (`vidara.to/e/<code>`).
+- **Uqload**: real 20 s upload OK (`files[].filecode`); embed `uqload.vc/embed-<code>.html`;
+  per-file rejections come back as string status "0:0:0:video is too short" (handled
+  with a tolerant decoder — the shared doodStreamInt would choke on it).
+- **AsiaStream**: real upload via direct POST `/api/upload` OK AND the full chunked
+  round-trip (`upload-chunk` × N → `upload-finalize`) OK; embed `streamasia.live/e/<code>`;
+  the videoId is client-chosen and becomes the file_code.
+
+Speed findings (uploads): node-3 log evidence shows a 2.31 GB file fanning out to 4
+hosts in parallel — VikingFile finished in 18 s (~128 MB/s), the slowest hosts
+(LuluStream/Mixdrop/DoodStream) ~110 s (~20 MB/s each). Runner uplink is NOT the
+bottleneck (VikingFile proved ≥1 Gbps burst); per-host per-connection ingest is.
+AsiaStream's chunked endpoint attacks exactly that: 8 MB chunks, up to 4 parallel
+connections (ASIASTREAM_CHUNKS), with automatic fallback to the direct POST —
+from this machine aggressive parallel chunks tripped Cloudflare's WAF, so
+concurrency is capped at 4 and every chunk failure falls back.
+
