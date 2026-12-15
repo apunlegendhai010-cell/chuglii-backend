@@ -1,0 +1,233 @@
+# Upload-host research — keyless/anonymous only — 2026-12-15
+
+Constraint from the operator: **no accounts, no API keys** — every host below is
+(or was) fully anonymous. Findings from web research + live probes fired from a
+residential IP this session. Recordings are multi-hundred-MB → multi-GB MP4s
+that must stay linkable long-term, so the bar is: anonymous upload API, ≥1 GB
+files, weeks-to-permanent retention, direct links or embeds.
+
+## Verdict up front
+
+The keyless + large-file + long-retention class is **thin and volatile right
+now**: FileDitch closed site-wide, AnonMP4's origin is down, Pixeldrain added a
+key wall, Bunkr went login-only. The fleet's keyless backbone that still works:
+GoFile, VikingFile, Streamain (via the relay Worker), CatBox (via relay, small
+files only).
+
+## Ranked findings
+
+### 1. AnonMP4 official API — the best keyless find (currently down)
+`POST https://anonmp4api.xyz/upload` — documented REST API: 20 GB, **no auth**,
+multipart, JSON response with `watch_url`; separate service docs at
+anonmp4.to/api-docs. Files "never expire", HLS streaming, delete tokens.
+- **Status**: unreachable today (the 525 origin outage affects their API domain
+  too — connection failed from here).
+- **When it returns**: the current Go uploader re-implements the browser flow
+  (`anonmp4.to/get-upload-node` + chunk POSTs, now 525ing). The documented API
+  on a separate domain is a cleaner, more stable path — migrate to it.
+
+### 2. Relay-Worker pattern = the universal keyless unblocker (proven today)
+Streamain blocks guests by source address — but a guest chunk POST through the
+`streamain-proxy` Cloudflare Worker **succeeded live** (residential IP also
+works, runner IP 403s, Cloudflare egress 200 + `file_link`). Any anonymous host
+that blocks datacenter IPs can be revived the same way with ~50 lines of
+Worker. No account, no key, no proxy vendor.
+
+### 3. Already-integrated keyless hosts (keep, verify they're healthy)
+- **GoFile** — unlimited, guest-token API, the workhorse. Healthy.
+- **VikingFile** — keyless, has served the fleet. Healthy.
+- **Streamain** — anonymous + 2 GB-less chunk flow; now working fleet-wide via
+  the relay (`STREAMAIN_PROXY_URL`).
+- **FileDitch** — anonymous 150 GB, best-in-class cap — **closed site-wide**
+  (re-verified today). Its 6h auto-disable re-probes; it may reopen.
+
+### 4. Inconclusive — need a browser-grade check (anti-bot gates)
+- **Racaty** — historically 10 GB anonymous with direct links; today serves a
+  JS/cookie challenge to plain HTTP clients. Not dead — just gated. Verify
+  from a real browser (the fleet's Chrome tooling can do this later).
+- **BowFile** — claims ~10 GB anonymous; homepage is a JS app, no static form
+  or API path visible. Same verification needed.
+- **Media.cm** — homepage up, `/api` 404 from here; inconclusive.
+
+### 4b. Round 2 — new keyless candidates from the maintained upload-tested
+catalogue (mirroruploadx.com, November 2026 — every entry verified by a real
+upload by them, not homepage claims)
+
+Filtered for the fleet: ≥2 GB anonymous + retention ≥ ~15 days:
+
+| Host | Free anon size | Retention | Probed today |
+|---|---|---|---|
+| **FileMirage** | **50 GB** | ~20 d | ✅ alive; page text confirms 50 GB; JS app (upload endpoint behind bundle) |
+| **Filester** | 10 GB | **~35 d** | ❌ unreachable from here right now — recheck |
+| **Fireload** | 2 GB | **~60 d** | ✅ alive; JS app |
+| **Files.fm** | 5 GB | ~30 d | ✅ alive but account-oriented UI; guest cap unclear |
+| **MegaUp** | 5 GB | ~30 d | not probed |
+| **Ufile** | 5 GB | ~28 d | not probed |
+| **ZeroFS** | 5 GB | ~15 d | ✅ alive; JS app |
+| **Send.now** | 5 GB | ~15 d | not probed |
+| **1fichier** | 5 GB | ~15 d | not probed (guest flow is the web form) |
+| **AkiraBox** | 5 GB | ~7 d | short — only as churn filler |
+
+The single most interesting target: **FileMirage (50 GB anonymous)** — the
+cap class of FileDitch, which the fleet just lost. Second: **Filester**
+(10 GB, 35-day retention) once it answers again.
+
+Caveat for the embed/stream class: most generic lockers hand out download-page
+links (wait timers, ads) rather than hotlinkable MP4s. Before integrating any
+of these, verify the LINK SHAPE — direct `video/mp4` with range support, or a
+clean embed — with a real upload. That check needs the browser tooling (their
+upload endpoints live inside JS bundles; plain-curl probes to guessed paths
+returned nothing useful today).
+
+### 5. Rejected for this fleet
+- **Bunkr** — now "private mode" (login required), 2 GB cap, inactive files
+  deleted after 30 days, bans movies/TV, domains rotate constantly.
+- **Pixeldrain** — anonymous uploads removed; API key now required (401
+  `authentication_required` verified live).
+- **Krakenfiles** — anonymous but ~1 GB cap: too small for recordings.
+- **Litterbox** (catbox temp) — 72 h max retention. **Uguu / tmpfiles.org /
+  0x0.st / filebin / transfer.sh** — too small, too short, or dead.
+- **1fichier** — anonymous web uploads exist but retention for anonymous files
+  is short and automation needs the web form flow; poor fit.
+
+### 4c. Round 3 — the "never expire" filter (operator requirement)
+
+Keyless + big files + **true no-expiry** is a very short list:
+
+| Host | Size | Expiry | Status |
+|---|---|---|---|
+| **AnonMP4** | 20 GB | **never** ("stored indefinitely", delete token only) | ⭐ the only keyless big-file permanent host found — but down (525 / API unreachable 2026-12-15) |
+| **FileDitch** | 150 GB | effectively permanent **while viewed** (45-day untouched reclaim) | closed site-wide |
+| **dbimg.app** | 75 MB (free) | **never** — permanent direct hotlinks, no account | ✅ alive (probed 200) — too small for recordings, **ideal for thumbnails/sprites/previews** (the ImgBB/ImgChest quota classes) |
+| **YourImageShare** | 200 MB | permanent by default, direct MP4 link, no account | ✅ alive (probed 200) — same thumbnail-class use |
+| **Sendvid** | 3 GB | historically permanent, direct links | ❌ unreachable from this network (connection reset, both www + apex) — dead or geo-gated |
+| GoFile / VikingFile / Filester / Fireload / MegaUp / etc. | big | **inactivity-based** (10–60 d) | not "never expire" — but see below |
+
+Two ways to get "never expire" in practice without accounts:
+
+1. **Self-healing links**: the nodes keep local copies (150+ GiB free each)
+   and re-upload to a live host when a link dies. Expiry becomes an
+   orchestration property of the fleet, not a property of any single host.
+2. **Keep-alive pinging**: inactivity-based hosts (GoFile ~10 d, Filester
+   ~35 d, Fireload ~60 d) can be held alive by periodically fetching the
+   published links — the existing edge workers (thumb-warmer) are a natural
+   home. Stream-embed hosts (Streamtape/VOE/Dood/Mixdrop) already self-sustain
+   on real viewer traffic from the site.
+
+### 4d. DEEP CHECK — retention fine-print of the fleet's ACTUAL hosts
+
+(first-party sources: official FAQ/ToS pages read this session)
+
+| Host (in use) | Real retention | Source |
+|---|---|---|
+| **GoFile** | free/guest = ephemeral: **10 days of inactivity**; survives on downloads; after that → cold storage, restoring needs Premium. Guest accounts capped at 10,000 contents | gofile.io/faq + /terms |
+| **VikingFile** | **deleted 15 days after last download** | vikingfile.com homepage |
+| **VOE.sx** | **60 days without a view** (resets per view; system may extend to 120 d / infinite); 3 TB free storage | voe.sx/faq |
+| **Streamtape** | ~**60 days without view/download**, "we only delete when storage is low" (so usually longer) | Streamtape's own forum replies |
+| Streamain | not published (JS-only site; nothing extractable) | — |
+| FileDitch | activity-based (45 d untouched reclaim) | prior fleet docs |
+| AnonMP4 | **never** | anonmp4.to/faq |
+
+**What this means:** "never expire" does not exist today among keyless big-file
+hosts that are actually up. AnonMP4 (20 GB, never) is the only one and it is
+down. Everything else lives on a **view/download clock** — and the two tightest
+clocks (GoFile 10 d, VikingFile 15 d) are the fleet's current anchors. Any
+recording nobody downloads for 10–15 days loses its GoFile/VikingFile link.
+
+Permanence without local storage therefore has exactly one shape right now:
+**keep the links active from the server side** (viewer traffic already does
+this for popular recordings; a scheduled link-checker/keep-alive fetch must
+cover the rest, before the 10/15-day windows close). This is not node-local —
+it runs on the always-on edge (workers) or any always-on host.
+
+### 4e. Round 3 — NEW VIDEO-EMBED HOSTS (the 2026 earn-per-view scene)
+
+Probed this session; the fleet already speaks the DoodStream/Streamtape API
+family, so most of these slot into existing patterns:
+
+| Host | Status probed | Why it matters |
+|---|---|---|
+| **PeeStream** ⭐ | ✅ alive (200); **API verified live** — `/api/folder/list` + `/api/upload/server` answer in the exact DoodStream JSON shape | **Never deletes videos for inactivity** (their own FAQ), unlimited storage/bandwidth, **legal adult content allowed**, DoodStream/SibSoft-style endpoints ("your scripts work after changing the base URL"), $46/10k US views, USDT payouts, remote URL + clone + Telegram uploads. Fixes BOTH "never expire" and "more video hosts" with one integration |
+| **Vidara** (vidara.to) | ✅ alive (200); API refs on page | $20/10k ES-tier rates, VOE-class embed host |
+| **StreamCash** (streamcash.to) | ✅ alive (200) | $16.50/10k embed host |
+| **StreamHG** (streamhg.com) | ✅ alive (200) | StreamWish-network host, $15/10k — same API family as the StreamWish key the fleet already holds |
+| **Playmate** (playmate.to) | ⚠ 525 right now | $45/10k Tier-1 embed host, USDC/BTC/USDT/LTC payouts — recheck when their origin answers |
+| **myUpload** (multi-host MPU) | not probed | Premium feature: one upload auto-copied to your DoodStream/Vidara/Playmate/LuluStream/StreamCash accounts — worth watching, not integrating |
+| **Vidhold** | ✅ alive (from round 1) | 5 GB, embed + direct links, remote URL upload |
+| **FileMoon** | known | 5 GB, pays free-tier users from day one, but Trustpilot 2/5 (delayed payments) — caution |
+
+Content-policy note: the fleet records adult cam streams. PeeStream and the
+KawaaS-family hosts (DoodStream/StreamWish/VidHide) explicitly allow legal
+adult content; generic file lockers often do not. Any new host must be checked
+for this before wiring it into the recorder.
+
+## Bottom line for the fleet
+Keyless does not mean hostless: the three keyless hosts already integrated
+(GoFile, VikingFile, Streamain-via-relay) carry recordings fine. The priority
+queue for browser-grade verification is now:
+1. **FileMirage** (50 GB anon) — replacement class for FileDitch
+2. **AnonMP4 official API** — when the origin recovers
+3. **Filester** (10 GB / 35 d) — when reachable again
+4. **Fireload / ZeroFS / Files.fm** — smaller caps but long retention
+5. Racaty / BowFile / Media.cm — gated, recheck
+
+---
+
+## Deep sweep #2 — PeeStream-like embed hosts (2026-12-15, evening)
+
+Method: WJunction threads (the webmaster forum where these hosts live/die) + direct
+probing of every candidate domain (HTTP liveness, API surface, retention + adult wording).
+
+### Tier 1 — implement candidates (match PeeStream profile)
+
+**Vidara.so** — strongest find of the sweep.
+- Official WJunction thread since Jan 2026: 3,678 replies / 476k views, staff active. Social proof in the adult-host thread ("pays good and counting accurate").
+- **Adult content: allowed** (stated in thread intro + community use for adult archives).
+- **"Files never expire" / "Lifetime file storage"** (thread intro + FAQ: "Do you remove inactive files? No. We do not delete inactive files."). Unlimited storage confirmed by staff in-thread.
+- REST API (KawaaS/DoodStream-style, near drop-in for our doodstream integrator):
+  - `GET https://api.vidara.so/v1/upload/server?api_key=` → upload node
+  - `POST https://s1.vidara.so/upload/NN` multipart (`api_key` + `file`)
+  - `GET /v1/upload/url?api_key=&url=` remote ingest; `/v1/upload/thumb`, `/v1/upload/sub`, `/v1/user/info`
+- DMCA: complies with valid takedowns (fine — our recordings are our own).
+- Payouts daily, $15 min. Not needed for us (storage-only use).
+- To verify on signup: per-file size cap (FAQ silent), and DMCA-reaction speed for cam archives.
+- Verdict: **best next host to implement** alongside PeeStream; same API family so ~1 day of work.
+
+### Tier 2 — real claims, but caution / not immediately usable
+
+**AsiaStreampro.com** (API: `api.asiastream.net`, Bearer auth, `/api/upload/remote`)
+- Claims: "100% Free Lifetime Storage (Guaranteed: NEVER Deleted!)", 18+ adult-friendly,
+  offshore privacy vault, private-video mode, REST + remote-URL ingest, HLS player,
+  domain-whitelist anti-leech (must register chuglii.in to embed).
+- Red flags: brand-new (first WJ thread Nov 2026), zero-reply self-threads, $5-signup-bonus
+  marketing, and staff astroturfing in other hosts' non-payment threads. Treat as
+  **experimental**: small test upload only, never a primary host, re-evaluate in 2-3 months.
+
+**ZoPlayer (powered by Gupload)** — NSFW-only host
+- No DMCA auto-deletion, "No expiry for active files", legal adult + warez allowed,
+  unlimited storage, JSON API + remote upload + iframe embeds.
+- **Blocker: invite-only for high-traffic partners** — revisit if our fleet's view counts grow.
+
+**Uqload.vc**
+- Free tier: video deleted after **60 days with no views** (inactivity). Premium:
+  never removed + direct HLS/MP4 via API. Unlimited storage, adult allowed, API + FTP.
+- Verdict: viable **paid fallback** ($ premium) if both PeeStream and Vidara degrade.
+
+### Tier 3 — ruled out this sweep
+
+- **xTapes.porn** — advertised "no file expire" on WJunction, but the domain is now
+  **expired/parked** (dead). Skip.
+- **EarnVids / StreamHG / StreamWish / StreamSB (Vidhide family)** — community reports
+  Sep-Nov 2026: unpaid payouts for months, telegram renamed, uploads erroring. Avoid.
+- **Kixbit** — self-hosted CDN software, not a host.
+
+### Updated retention table (embed/never-expire class)
+
+| Host | Retention | Adult | API | Status |
+|---|---|---|---|---|
+| PeeStream | never deletes | yes | DoodStream-style | **live in fleet** |
+| **Vidara.so** | never deletes | yes | KawaaS-style (`api.vidara.so/v1`) | **implement next** |
+| AsiaStreampro | claims never | yes | REST Bearer | watch-list (new host) |
+| ZoPlayer/GUpload | no expiry for active | NSFW only | JSON (gated) | invite-only |
+| Uqload.vc | 60d free / never premium | yes | yes | paid fallback |
+| AnonMP4 | never (anon, 50 GB!) | legal adult | keyless | origin down (525) |
