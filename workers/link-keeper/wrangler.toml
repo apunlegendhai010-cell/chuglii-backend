@@ -1,0 +1,17 @@
+name = "link-keeper"
+main = "src/index.js"
+compatibility_date = "2025-04-01"
+
+# Touch activity-windowed hosts' pages so their expiry clocks reset.
+# Free plan: 50 subrequests/invocation -> MAX_TOUCHES=45 leaves room for
+# the select + batched upsert. 6 crons/hour x 45 = ~6,480 touches/day.
+[triggers]
+crons = ["*/10 * * * *"]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+
+[vars]
+# SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are secrets (wrangler secret put)

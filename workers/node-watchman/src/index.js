@@ -666,6 +666,20 @@ async function runWithConcurrency(configs, limit, fn) {
 
 export default {
   async scheduled(event, env, ctx) {
+    // Phase 3 keep-alive: nudge link-keeper every 10th minute (its own cron
+    // trigger isn't available — free plan caps at 5/account). Fire-and-forget;
+    // the keeper also self-limits in case of overlap.
+    if (env.KEEPER_URL && Math.floor(Date.now() / 60000) % 10 === 0) {
+      ctx.waitUntil(
+        fetch(env.KEEPER_URL + "/tick", {
+          method: "POST",
+          headers: { "x-keeper-token": env.KEEPER_TOKEN || "" },
+        })
+          .then((r) => r.text())
+          .then((t) => console.log("[link-keeper]", t.slice(0, 200)))
+          .catch((e) => console.error("[link-keeper] tick failed:", e.message))
+      );
+    }
     const configs = await buildConfigs(env);
     if (configs.length === 0) {
       console.error("No GitHub tokens configured (GITHUB_TOKEN / GITHUB_TOKEN_B)");
