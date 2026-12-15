@@ -2,6 +2,8 @@ package uploader
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -965,4 +967,20 @@ func FormatResults(results []UploadResult) string {
 
 	output = fmt.Sprintf("Upload completed: %d/%d successful\n%s", successCount, len(results), output)
 	return output
+}
+
+// fileSHA256 hashes a file in chunks (memory-safe for multi-GB masters).
+// Best-effort: an empty string means hashing failed and the caller should
+// skip its integrity comparison rather than fail the upload.
+func fileSHA256(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

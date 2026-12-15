@@ -429,6 +429,11 @@ func (p *Pipeline) stageUploadVideos(ch *Channel) error {
 			if p.FileHash != "" {
 				if recovered := server.LoadJournalLinks(p.FileHash); len(recovered) > 0 {
 					ch.Info("upload: recovered %d links from journal for %s", len(recovered), filename)
+					for h := range recovered {
+						if uploader.IsMasterHost(h) {
+							delete(recovered, h) // archive-tier links never become playback links
+						}
+					}
 					p.Links = recovered
 					for host, link := range recovered {
 						if p.EmbedURL == "" {
@@ -452,6 +457,9 @@ func (p *Pipeline) stageUploadVideos(ch *Channel) error {
 			// instead of showing "pending" for a host that already has the file.
 			if recovered := server.LoadJournalLinks(p.FileHash); len(recovered) > 0 {
 				for host, link := range recovered {
+					if uploader.IsMasterHost(host) {
+						continue // archive-tier links never become playback links
+					}
 					if p.Links[host] == "" {
 						p.Links[host] = link
 						if p.EmbedURL == "" {
@@ -743,6 +751,39 @@ func (p *Pipeline) stageUploadVideos(ch *Channel) error {
 		status := fmt.Sprintf("uploaded %d/%d hosts — processing", len(p.Links), len(allHosts))
 		ch.SetUploadProgress(filename, status, 80, len(p.Links), len(allHosts), p.FileSize, p.FileSize, "", hosts)
 	}
+
+	// Archive-tier (master) upload: one durable copy per archive host
+	// (Uploadg/Origrid/Hxfile) alongside the playback fan-out. Runs in the
+	// background — the playback links are already persisted and a slow
+	// archive host must never delay the pipeline stage. Results are
+	// JOURNAL-ONLY: master links must never enter p.Links/embed_url, or the
+	// site's server switcher would show file-host download pages as
+	// "servers". uploader.IsMasterHost guards every path that could leak
+	// them into p.Links (including journal recovery).
+	go func() {
+		mu := uploader.NewMastersUploader()
+		avail := mu.AvailableMasters()
+		if len(avail) == 0 {
+			return
+		}
+		for _, r := range mu.Upload(filePath) {
+			if r.Error != nil {
+				// Archive failures are non-fatal: the recording is already
+				// published. Journal them so sweeps can re-master later.
+				ch.Warn("master: [%s] %s: %v", r.Host, filename, r.Error)
+				if p.FileHash != "" {
+					_ = server.SaveJournalEntry(p.FileHash, filename, r.Host, "failed", "", p.FileSize, r.Error.Error())
+				}
+				continue
+			}
+			ch.Info("master: [%s] archived — %s", r.Host, r.DownloadLink)
+			if p.FileHash != "" {
+				if jErr := server.SaveJournalEntry(p.FileHash, filename, r.Host, "success", r.DownloadLink, p.FileSize, ""); jErr != nil {
+					ch.Error("master: journal write failed for [%s]: %v", r.Host, jErr)
+				}
+			}
+		}
+	}()
 
 	return nil
 }

@@ -1,0 +1,112 @@
+package uploader
+
+import (
+	"fmt"
+	"os"
+	"sync"
+)
+
+// Master-archive tier.
+//
+// These hosts are ARCHIVE-only: every finished recording gets one durable
+// copy here in addition to the playback fan-out. Their links are journaled
+// (host names below) but never flow into recordings.links / embed_url —
+// they are file-host download pages, not players, and must never appear in
+// the site's server switcher. The pipeline enforces that split via
+// IsMasterHost.
+//
+// BuzzHeavier was evaluated and REJECTED for this tier (2026-12-15): free
+// accounts get a 4-day base expiry (verified live — even account-keyed
+// uploads), machine downloads are blocked by Turnstile, so nothing can keep
+// the copies alive. Its €18/TB permanent plan remains an option if the
+// tier ever needs a third host.
+
+// MasterHosts lists the archive-tier host names in preference order:
+// Uploadg (never expires — verified expires_at=null), Origrid (90 days,
+// never-expire after the Contributor ramp), Hxfile (180 days inactivity).
+var MasterHosts = []string{"Uploadg", "Origrid", "Hxfile"}
+
+var masterHostSet = func() map[string]bool {
+	m := map[string]bool{}
+	for _, h := range MasterHosts {
+		m[h] = true
+	}
+	return m
+}()
+
+// IsMasterHost reports whether the given host is an archive-tier host whose
+// links must be journaled but never shown on the site.
+func IsMasterHost(host string) bool { return masterHostSet[host] }
+
+// masterMaxFileSize is Hxfile's free per-file cap; masters larger than this
+// skip that host (per-file skip — never a host-disable).
+const hxfileMaxFileSize = 5 << 30
+
+// MastersUploader uploads one file to every configured archive host in
+// parallel and returns per-host results. Failures are per-host: an archive
+// host being down never blocks the recording (the playback fan-out already
+// succeeded by the time this runs) and never disables video hosts.
+type MastersUploader struct {
+	uploadg   *UploadgUploader
+	origrid   *OrigridUploader
+	hxfile    *HxfileUploader
+	available map[string]uploaderFunc
+	once      sync.Once
+}
+
+// NewMastersUploader builds the archive-tier uploader set from env.
+func NewMastersUploader() *MastersUploader {
+	return &MastersUploader{
+		uploadg: NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
+		origrid: NewOrigridUploader(os.Getenv("ORIGRID_API_KEY")),
+		hxfile:  NewHxfileUploader(),
+	}
+}
+
+// AvailableMasters returns the archive host names that have credentials.
+func (m *MastersUploader) AvailableMasters() []string {
+	m.once.Do(func() {
+		m.available = map[string]uploaderFunc{}
+		if m.uploadg.token != "" {
+			m.available["Uploadg"] = m.uploadg.UploadWithProgress
+		}
+		if m.origrid.token != "" {
+			m.available["Origrid"] = m.origrid.UploadWithProgress
+		}
+		if m.hxfile.keys.count() > 0 {
+			m.available["Hxfile"] = m.hxfile.UploadWithProgress
+		}
+	})
+	out := make([]string, 0, len(m.available))
+	for _, h := range MasterHosts {
+		if _, ok := m.available[h]; ok {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// Upload uploads the file to every available archive host in parallel.
+func (m *MastersUploader) Upload(filePath string) []UploadResult {
+	hosts := m.AvailableMasters()
+	results := make([]UploadResult, len(hosts))
+	var wg sync.WaitGroup
+	for i, host := range hosts {
+		wg.Add(1)
+		go func(i int, host string) {
+			defer wg.Done()
+			// Hxfile's 5 GB free cap: per-file skip, not a failure.
+			if host == "Hxfile" {
+				if fi, err := os.Stat(filePath); err == nil && fi.Size() > hxfileMaxFileSize {
+					results[i] = UploadResult{Host: host, Error: fmt.Errorf(
+						"skipped: file larger than Hxfile's 5 GB free cap (%d bytes)", fi.Size())}
+					return
+				}
+			}
+			link, err := m.available[host](filePath, nil)
+			results[i] = UploadResult{Host: host, DownloadLink: link, Error: err}
+		}(i, host)
+	}
+	wg.Wait()
+	return results
+}
