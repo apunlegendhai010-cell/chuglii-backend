@@ -134,18 +134,32 @@ func Run(ctx context.Context, cfg Config) error {
 
 func heartbeatLoop(ctx context.Context, client *database.Client, cfg *Config) {
 	host, _ := os.Hostname()
+	first := true
 	for {
-		row := &database.Node{
-			NodeID:          cfg.NodeID,
-			Hostname:        host,
-			InstanceLabel:   os.Getenv("INSTANCE_LABEL"),
-			SoftwareVersion: "processor",
-			Status:          "online",
-			CurrentLoad:     0,
-			Role:            "processor",
+		if first {
+			// Register (or refresh) the node row with role='processor' so the
+			// assignment controller never treats this node as a recorder.
+			row := &database.Node{
+				NodeID:          cfg.NodeID,
+				Hostname:        host,
+				InstanceLabel:   os.Getenv("INSTANCE_LABEL"),
+				SoftwareVersion: "processor",
+				Status:          "online",
+				CurrentLoad:     0,
+				Role:            "processor",
+			}
+			if err := client.UpsertNode(row); err != nil {
+				cfg.Logger.Warn("[%s] register: %v", cfg.NodeID, err)
+			}
+			first = false
 		}
-		if err := client.UpsertNode(row); err != nil {
+		// HeartbeatNode writes last_heartbeat=now(); UpsertNode alone does not
+		// (its JSON omits the empty timestamp), which left the row stale.
+		if err := client.HeartbeatNode(cfg.NodeID, 0); err != nil {
 			cfg.Logger.Warn("[%s] heartbeat: %v", cfg.NodeID, err)
+		}
+		if err := client.EnsureNodeOnline(cfg.NodeID); err != nil {
+			cfg.Logger.Warn("[%s] ensure online: %v", cfg.NodeID, err)
 		}
 		if !sleepCtx(ctx, time.Minute) {
 			return
