@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -42,11 +41,15 @@ func NewHxfileUploader() *HxfileUploader {
 		client: &http.Client{
 			Timeout: 120 * time.Minute,
 			Transport: &http.Transport{
+				Proxy:               nil,
 				MaxIdleConns:        100,
 				MaxIdleConnsPerHost: 100,
 				IdleConnTimeout:     90 * time.Second,
 				DisableCompression:  true,
-				DialContext:         (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+				// DoH-resilient dialer: some networks blackhole hxfile.co via
+				// DNS (loopback answer). Falls back to DoH and dials the real
+				// Cloudflare edge directly with the normal TLS SNI.
+				DialContext: dohDialContext,
 			},
 		},
 	}

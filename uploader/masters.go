@@ -38,9 +38,11 @@ var masterHostSet = func() map[string]bool {
 // links must be journaled but never shown on the site.
 func IsMasterHost(host string) bool { return masterHostSet[host] }
 
-// masterMaxFileSize is Hxfile's free per-file cap; masters larger than this
-// skip that host (per-file skip — never a host-disable).
-const hxfileMaxFileSize = 5 << 30
+// hxfileMaxFileSize is Hxfile's real free per-file cap. The API rejects
+// anything above 2024 MB with "Max filesize limit exceeded! Filesize limit:
+// 2024 Mb" (observed live on the nodes 2026-12-16 — the old 5 GB constant
+// let oversized files fail instead of being skipped for this host).
+const hxfileMaxFileSize = 2024 * 1024 * 1024
 
 // MastersUploader uploads one file to every configured archive host in
 // parallel and returns per-host results. Failures are per-host: an archive
@@ -108,11 +110,11 @@ func (m *MastersUploader) UploadTo(filePath string, hosts []string) []UploadResu
 		wg.Add(1)
 		go func(i int, host string, fn uploaderFunc) {
 			defer wg.Done()
-			// Hxfile's 5 GB free cap: per-file skip, not a failure.
+			// Hxfile's 2024 MB free cap: per-file skip, not a failure.
 			if host == "Hxfile" {
 				if fi, err := os.Stat(filePath); err == nil && fi.Size() > hxfileMaxFileSize {
 					results[i] = UploadResult{Host: host, Error: fmt.Errorf(
-						"skipped: file larger than Hxfile's 5 GB free cap (%d bytes)", fi.Size())}
+						"skipped: file larger than Hxfile's 2024 MB free cap (%d bytes)", fi.Size())}
 					return
 				}
 			}

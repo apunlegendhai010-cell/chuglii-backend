@@ -82,6 +82,10 @@ func (u *OrigridUploader) UploadWithProgress(filePath string, progress ProgressF
 			return link, nil
 		}
 		lastErr = fmt.Errorf("upload file: %w", err)
+		if isOrigridQuotaFull(err) {
+			// Not transient: every retry fails instantly with the same 413.
+			return "", fmt.Errorf("origrid: storage quota full (50 GB free plan) — skipped")
+		}
 		if isUploadRateLimited(err) {
 			time.Sleep(uploadBackoff(attempt, err))
 			lastErr = nil
@@ -251,4 +255,15 @@ func (u *OrigridUploader) uploadOnce(filePath string, progress ProgressFunc) (st
 	}
 
 	return "https://origrid.io/d/" + fileID, nil
+}
+
+// isOrigridQuotaFull reports the free-plan storage cap rejection
+// (HTTP 413 JSON: "Not enough storage left on your plan (50 GB)...").
+func isOrigridQuotaFull(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Not enough storage left") ||
+		(strings.Contains(msg, "status 413") && strings.Contains(msg, "/upload/create"))
 }

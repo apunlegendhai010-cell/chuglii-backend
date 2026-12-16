@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -113,7 +114,15 @@ func (u *UploadgUploader) authedJSON(method, path, body string) (*http.Response,
 }
 
 func (u *UploadgUploader) uploadOnce(filePath string, progress ProgressFunc) (string, error) {
-	// Step 1: upload.
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		return "", fmt.Errorf("stat file: %w", err)
+	}
+	if fi.Size() > uploadgDirectLimit {
+		return u.uploadTUS(filePath, fi.Size(), progress)
+	}
+
+	// Step 1: upload (small files only — see uploadgDirectLimit).
 	body, contentLen, contentType, file, err := multipartStreamWithProgress(
 		nil, "file", filePath, "Uploadg", progress,
 	)
@@ -168,8 +177,14 @@ func (u *UploadgUploader) uploadOnce(filePath string, progress ProgressFunc) (st
 		return "", fmt.Errorf("uploadg: checksum mismatch (local %s vs server %s)", local[:16], up.FileEntry.Checksum[:16])
 	}
 
+	return u.finishUpload(up.FileEntry.ID)
+}
+
+// finishUpload creates the public shareable link for an uploaded file entry
+// (the direct and TUS paths share this step).
+func (u *UploadgUploader) finishUpload(entryID int64) (string, error) {
 	// Step 2: public shareable link (expires_at=null on free accounts).
-	lr, err := u.authedJSON("POST", fmt.Sprintf("/file-entries/%d/shareable-link", up.FileEntry.ID), "{}")
+	lr, err := u.authedJSON("POST", fmt.Sprintf("/file-entries/%d/shareable-link", entryID), "{}")
 	if err != nil {
 		return "", fmt.Errorf("create shareable link: %w", err)
 	}

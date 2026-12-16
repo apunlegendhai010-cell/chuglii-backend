@@ -112,3 +112,24 @@ On failure: `processing_queue.status='failed'`, `error` recorded — retried up 
 | Master links (journal-only) never touched → Origrid 90d / Hxfile 180d inactivity risk | New worker `workers/master-keeper` touches due `upload_journal` master links and bumps `updated_at` (cron slot limit means node-watchman nudges it every 10 min on the +5 minute offset, separate invocation budget). |
 
 Hardware constraint: recording and processing run on GitHub Windows runners with work dirs on `D:` (`PROCESSOR_WORK_DIR=D:/videos`, scratch per job) to get 150+ GB of free disk.
+
+## Master-archive fixes (live findings, 2026-12-16)
+
+- **Uploadg 413 → TUS.** Every recording upload to Uploadg failed with a Cloudflare
+  `413 Payload Too Large` (the `POST /api/v1/uploads` body passes through Cloudflare's
+  100 MB proxied-request cap). Uploadg's own web client uses TUS resumable uploads
+  (`POST /api/v1/tus/upload` → 32 MB `PATCH` chunks → `POST /api/v1/tus/entries`
+  `{uploadKey}` → shareable link). `uploader/uploadg_tus.go` implements this flow and
+  `uploadOnce` switches to it for files > 90 MB; verified live with a 100 MB upload.
+- **Origrid quota.** Free plan is 50 GB; once full `/upload/create` returns 413
+  "Not enough storage left on your plan (50 GB)". The uploader now fails fast with a
+  clear "storage quota full — skipped" message instead of retrying 3×. Uploadg
+  (unlimited, never-expires) is the primary master, so a full Origrid does not block
+  archiving; delete old Origrid files or upgrade if it should resume.
+- **Hxfile.** Real per-file API cap is 2024 MB (not 5 GB) — oversized files are now
+  skipped per-host instead of failing. Some networks blackhole `hxfile.co` via DNS
+  (loopback answer); the uploader now falls back to DNS-over-HTTPS and dials the real
+  Cloudflare edge with normal TLS SNI. Verified live from the blocked machine.
+- **Dead playback hosts disabled** via `DISABLED_UPLOAD_HOSTS` secret on all node repos:
+  `AnonMP4,FileDitch,AsiaStream,Streamain,VOE.sx` (zero journal successes in 24 h; VOE
+  keys exhausted since 2026-12-07, AsiaStream/Streamain never succeeded).

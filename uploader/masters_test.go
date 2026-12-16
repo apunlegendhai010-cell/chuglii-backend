@@ -219,14 +219,15 @@ func TestHxfileNoKeyFailsFast(t *testing.T) {
 	}
 }
 
-// TestMastersUploadSkipsOversizedForHxfile pins the 5 GB per-file skip: a
-// file larger than Hxfile's free cap must be skipped on Hxfile only, while
-// other master hosts still receive it.
+// TestMastersUploadSkipsOversizedForHxfile pins the per-file skip: a file
+// larger than Hxfile's real cap (2024 MB, enforced by their API — observed
+// live 2026-12-16) must be skipped on Hxfile only, while other master hosts
+// still receive it.
 func TestMastersUploadSkipsOversizedForHxfile(t *testing.T) {
 	// Unit-level: the size gate lives in MastersUploader.Upload; exercised
 	// here through the shared constant so the cap and the gate can't drift.
-	if hxfileMaxFileSize != 5<<30 {
-		t.Fatalf("hxfileMaxFileSize = %d, want 5 GiB", hxfileMaxFileSize)
+	if hxfileMaxFileSize != 2024*1024*1024 {
+		t.Fatalf("hxfileMaxFileSize = %d, want 2024 MiB", hxfileMaxFileSize)
 	}
 	for _, h := range MasterHosts {
 		if !IsMasterHost(h) {

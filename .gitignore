@@ -129,3 +129,6 @@ manager/upload-complete.flag
 tunnel-url.txt
 
 relay-key.txt NOT ignored
+
+# Local key file — never commit
+workers/streamain-proxy/relay-key.txt
