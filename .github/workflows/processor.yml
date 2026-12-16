@@ -71,7 +71,15 @@ jobs:
           [System.IO.File]::WriteAllText("$PWD/.env", $text, (New-Object System.Text.UTF8Encoding($false)))
           Write-Host "[.env] written ($($text.Length) chars)"
 
+      - name: Cache Go modules
+        id: cache-gomod
+        uses: actions/cache@v4
+        with:
+          path: C:/Users/runneradmin/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
       - name: Cache Go build cache
+        id: cache-gobuild
         uses: actions/cache@v4
         with:
           path: .gocache
@@ -84,7 +92,7 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       # Cache the real FFmpeg/FFprobe binaries across sessions (choco install
       # takes ~22s every boot otherwise). Note: do NOT copy the chocolatey
@@ -92,6 +100,7 @@ jobs:
       # fail with exit -1 (0xffffffff) outside their install dir; copy the
       # real exes from chocolatey/lib/ffmpeg/tools instead.
       - name: Cache FFmpeg
+        id: cache-ffmpeg
         uses: actions/cache@v4
         with:
           path: C:/ffmpeg-bin
@@ -126,6 +135,15 @@ jobs:
           & "$dir/ffmpeg.exe" -version | Select-Object -First 1
           & "$dir/ffprobe.exe" -version | Select-Object -First 1
 
+      # Save caches right after they are built so even a cancelled/restarted
+      # session leaves a warm cache for the next boot.
+      - name: Save FFmpeg cache
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:/ffmpeg-bin
+          key: ffmpeg-win64-real-v2
+
       - name: Build processor binary
         shell: pwsh
         run: |
@@ -133,6 +151,20 @@ jobs:
           go build -o chaturbate-dvr.exe .
           if (-not (Test-Path chaturbate-dvr.exe)) { throw "build produced no binary" }
           Write-Host "built $((Get-Item chaturbate-dvr.exe).Length) bytes"
+
+      - name: Save Go module cache
+        if: steps.cache-gomod.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:/Users/runneradmin/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Save Go build cache
+        if: steps.cache-gobuild.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .gocache
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum', '**/*.go') }}
 
       - name: Run processing node
         shell: pwsh
