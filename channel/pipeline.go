@@ -235,6 +235,9 @@ func pipelineFromDBState(s *database.PipelineState) *Pipeline {
 }
 
 // stageThumbnail generates thumbnails, sprite, preview and uploads to image
+// hosts. LEGACY: no longer called by processPipeline — thumbnails now happen
+// on the dedicated processing node. Kept for the legacy tests/manual paths.
+//
 // hosts, then persists the URLs to Supabase IMMEDIATELY.
 //
 // Persisting here (rather than only in stageSaveMetadata) is deliberate: the
@@ -368,7 +371,12 @@ func (p *Pipeline) stageThumbnail(ch *Channel) error {
 	return nil
 }
 
-// stageUploadVideos uploads the video file to all configured hosts.
+// stageUploadVideos uploads the video file to all playback hosts.
+//
+// LEGACY: no longer called by processPipeline since the dedicated processing
+// node architecture (recording nodes archive masters only; node-6 uploads to
+// playback hosts via processnode). Kept because legacy tests still exercise
+// its retry/semaphore behavior — do not wire it back into processPipeline.
 // Uses the upload journal to skip hosts that already have the file.
 // Does NOT advance the pipeline stage — the caller manages stage transitions.
 func (p *Pipeline) stageUploadVideos(ch *Channel) error {

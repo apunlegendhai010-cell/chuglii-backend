@@ -687,6 +687,21 @@ export default {
           .catch((e) => console.error("[link-keeper] tick failed:", e.message))
       );
     }
+    // Phase 3 archive-tier keep-alive: master links (Origrid / Hxfile) live
+    // only in upload_journal, so link-keeper cannot see them. Nudge
+    // master-keeper on the 5-minute offset (separate invocation = its own
+    // 50-subrequest budget).
+    if (env.MASTER_KEEPER_URL && Math.floor(Date.now() / 60000) % 10 === 5) {
+      ctx.waitUntil(
+        fetch(env.MASTER_KEEPER_URL + "/tick", {
+          method: "POST",
+          headers: { "x-keeper-token": env.MASTER_KEEPER_TOKEN || "" },
+        })
+          .then((r) => r.text())
+          .then((t) => console.log("[master-keeper]", t.slice(0, 200)))
+          .catch((e) => console.error("[master-keeper] tick failed:", e.message))
+      );
+    }
     const configs = await buildConfigs(env);
     if (configs.length === 0) {
       console.error("No GitHub tokens configured (GITHUB_TOKEN / GITHUB_TOKEN_B)");

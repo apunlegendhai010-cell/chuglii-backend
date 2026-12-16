@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/teacat/chaturbate-dvr/channel"
@@ -37,10 +38,14 @@ type Config struct {
 	PollInterval time.Duration
 	MaxAttempts  int
 	RetryBackoff time.Duration
-	Logger       Logger
-
-	// OnJobBytes is called while a job runs so the heartbeat can report load.
-	OnJobBytes func(int64)
+	// Workers is how many queued recordings are processed concurrently. Each
+	// job downloads its own master copy and uploads to all playback hosts;
+	// the uploader's host semaphores keep per-host concurrency bounded.
+	Workers int
+	// JobTimeout caps a single job (download + ffmpeg + thumbnails + uploads)
+	// so one wedged transfer cannot occupy a worker forever.
+	JobTimeout time.Duration
+	Logger     Logger
 }
 
 // DefaultConfig returns the processing-node defaults.
@@ -49,8 +54,10 @@ func DefaultConfig() Config {
 		NodeID:       "node-6",
 		WorkDir:      "D:\\videos",
 		PollInterval: 20 * time.Second,
-		MaxAttempts:  3,
+		MaxAttempts:  5,
 		RetryBackoff: 10 * time.Minute,
+		Workers:      3,
+		JobTimeout:   60 * time.Minute,
 		Logger:       stdLogger{},
 	}
 }
@@ -71,6 +78,12 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Logger == nil {
 		cfg.Logger = stdLogger{}
 	}
+	if cfg.Workers <= 0 {
+		cfg.Workers = 1
+	}
+	if cfg.JobTimeout <= 0 {
+		cfg.JobTimeout = 60 * time.Minute
+	}
 	if err := cfg.ensureDirs(); err != nil {
 		return fmt.Errorf("processor work dir: %w", err)
 	}
@@ -79,55 +92,88 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("processor: Supabase not configured")
 	}
 
+	// A processing row present at session boot belongs to a dead session
+	// (the workflow concurrency group guarantees one processor session at a
+	// time) — put it straight back on the queue instead of waiting for the
+	// stale-claim timeout.
+	if err := client.RequeueProcessingJobs(); err != nil {
+		cfg.Logger.Warn("[%s] boot requeue of processing rows: %v", cfg.NodeID, err)
+	}
+
 	go heartbeatLoop(ctx, client, &cfg)
 
-	// Recover stale claims / dead jobs once at boot.
-	cfg.Logger.Info("[%s] processing node started — work dir %s, poll %s", cfg.NodeID, cfg.WorkDir, cfg.PollInterval)
+	cfg.Logger.Info("[%s] processing node started — work dir %s, %d worker(s), poll %s, job timeout %s",
+		cfg.NodeID, cfg.WorkDir, cfg.Workers, cfg.PollInterval, cfg.JobTimeout)
 
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.Workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			workerLoop(ctx, client, &cfg, idx)
+		}(i)
+	}
+	wg.Wait()
+	cfg.Logger.Info("[%s] processing node stopped", cfg.NodeID)
+	return nil
+}
+
+// workerLoop claims and processes jobs until the session context ends.
+func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx int) {
 	for {
 		if ctx.Err() != nil {
-			cfg.Logger.Info("[%s] stopping (context done)", cfg.NodeID)
-			return nil
+			return
 		}
 		job, err := client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff)
 		if err != nil {
-			cfg.Logger.Warn("[%s] claim job: %v", cfg.NodeID, err)
+			cfg.Logger.Warn("[%s/w%d] claim job: %v", cfg.NodeID, idx, err)
 			if !sleepCtx(ctx, cfg.PollInterval) {
-				return nil
+				return
 			}
 			continue
 		}
 		if job == nil {
 			if !sleepCtx(ctx, cfg.PollInterval) {
-				return nil
+				return
 			}
 			continue
 		}
 
-		cfg.Logger.Info("[%s] claimed job %s (attempt %d/%d)", cfg.NodeID, job.Filename, job.Attempts, cfg.MaxAttempts)
+		cfg.Logger.Info("[%s/w%d] claimed job %s (attempt %d/%d)", cfg.NodeID, idx, job.Filename, job.Attempts, cfg.MaxAttempts)
+		jobCtx, cancel := context.WithTimeout(ctx, cfg.JobTimeout)
 		jobErr := func() (err error) {
 			defer func() {
 				if r := recover(); r != nil {
 					err = fmt.Errorf("panic: %v", r)
 				}
 			}()
-			return processJob(ctx, client, &cfg, job)
+			return processJob(jobCtx, client, cfg, job)
 		}()
+		cancel()
 
 		// Clean the scratch area on both outcomes.
 		os.RemoveAll(filepath.Join(cfg.scratchDir(), job.ID))
 
 		if jobErr != nil {
-			cfg.Logger.Error("[%s] job %s failed (attempt %d): %v", cfg.NodeID, job.Filename, job.Attempts, jobErr)
+			if ctx.Err() != nil {
+				// Session is ending — release the claim WITHOUT counting the
+				// attempt as failed; the next session picks it up immediately.
+				cfg.Logger.Info("[%s/w%d] session ending mid-job for %s — releasing to the queue", cfg.NodeID, idx, job.Filename)
+				if rerr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rerr != nil {
+					cfg.Logger.Warn("[%s/w%d] release job %s: %v", cfg.NodeID, idx, job.Filename, rerr)
+				}
+				return
+			}
+			cfg.Logger.Error("[%s/w%d] job %s failed (attempt %d/%d): %v", cfg.NodeID, idx, job.Filename, job.Attempts, cfg.MaxAttempts, jobErr)
 			if ferr := client.FailProcessingJob(job.ID, jobErr.Error()); ferr != nil {
-				cfg.Logger.Warn("[%s] could not record failure for %s: %v", cfg.NodeID, job.Filename, ferr)
+				cfg.Logger.Warn("[%s/w%d] could not record failure for %s: %v", cfg.NodeID, idx, job.Filename, ferr)
 			}
 			continue
 		}
 		if cerr := client.CompleteProcessingJob(job.ID); cerr != nil {
-			cfg.Logger.Error("[%s] could not mark %s done: %v", cfg.NodeID, job.Filename, cerr)
+			cfg.Logger.Error("[%s/w%d] could not mark %s done: %v", cfg.NodeID, idx, job.Filename, cerr)
 		} else {
-			cfg.Logger.Info("[%s] job %s done", cfg.NodeID, job.Filename)
+			cfg.Logger.Info("[%s/w%d] job %s done", cfg.NodeID, idx, job.Filename)
 		}
 	}
 }
@@ -200,13 +246,9 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		return fmt.Errorf("no successful master-archive link in the journal for %s", filename)
 	}
 
-	// ── 2. download the master copy ─────────────────────────────────────
-	fileHash := job.FileHash
-	if err := DownloadMaster(ctx, links, rawPath, fileHash, logf); err != nil {
-		return fmt.Errorf("download master: %w", err)
-	}
-
-	// ── 3. metadata row (written by the recording node at enqueue) ──────
+	// ── 2. metadata row (written by the recording node at enqueue) ──────
+	// Checked BEFORE downloading so a missing row fails fast without pulling
+	// a multi-GB master copy.
 	rec, err := client.GetRecording(filename)
 	if err != nil || rec == nil {
 		return fmt.Errorf("recording row missing for %s: %v", filename, err)
@@ -214,6 +256,12 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	username := rec.Username
 	if username == "" {
 		username = job.Username
+	}
+
+	// ── 3. download the master copy ─────────────────────────────────────
+	fileHash := job.FileHash
+	if err := DownloadMaster(ctx, links, rawPath, fileHash, logf); err != nil {
+		return fmt.Errorf("download master: %w", err)
 	}
 
 	// ── 4. ffmpeg process (faststart MP4 remux) ─────────────────────────
@@ -327,14 +375,18 @@ func uploadToPlaybackHosts(filename, filePath, fileHash string, fileSize int64, 
 	}
 
 	links := map[string]string{}
-	// Recover links already earned by previous failed attempts from the journal.
+	// Recover links already earned by previous attempts (possibly in an earlier
+	// processor session on a different runner) — LoadJournalByHash merges the
+	// local journal with Supabase, so DB-only journal entries are covered.
 	if fileHash != "" {
-		for h, l := range server.LoadJournalLinks(fileHash) {
-			if uploader.IsMasterHost(h) {
-				continue
-			}
-			if l != "" {
-				links[h] = l
+		if entries, jerr := server.LoadJournalByHash(fileHash); jerr == nil {
+			for _, e := range entries {
+				if e.Status != "success" || e.Link == "" || uploader.IsMasterHost(e.Host) {
+					continue
+				}
+				if _, exists := links[e.Host]; !exists {
+					links[e.Host] = e.Link
+				}
 			}
 		}
 	}

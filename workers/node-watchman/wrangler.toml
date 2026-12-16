@@ -13,6 +13,7 @@ compatibility_date = "2025-04-01"
 [vars]
 GITHUB_OWNER = "apunlegendhai010-cell"
 KEEPER_URL = "https://link-keeper.maskmails.workers.dev"
+MASTER_KEEPER_URL = "https://master-keeper.maskmails.workers.dev"
 
 # The GitHub Personal Access Token (classic with `repo` + `workflow` scopes)
 # used to read workflow runs and dispatch new ones.

@@ -88,12 +88,25 @@ func (m *MastersUploader) AvailableMasters() []string {
 
 // Upload uploads the file to every available archive host in parallel.
 func (m *MastersUploader) Upload(filePath string) []UploadResult {
-	hosts := m.AvailableMasters()
+	return m.UploadTo(filePath, m.AvailableMasters())
+}
+
+// UploadTo uploads the file only to the given archive hosts (a subset of
+// AvailableMasters) in parallel. Callers pass only the hosts that do NOT
+// already have the file per the upload journal, so retries never create
+// duplicate archive copies.
+func (m *MastersUploader) UploadTo(filePath string, hosts []string) []UploadResult {
+	m.AvailableMasters() // ensure m.available is initialised
 	results := make([]UploadResult, len(hosts))
 	var wg sync.WaitGroup
 	for i, host := range hosts {
+		fn, ok := m.available[host]
+		if !ok {
+			results[i] = UploadResult{Host: host, Error: fmt.Errorf("archive host %s not available", host)}
+			continue
+		}
 		wg.Add(1)
-		go func(i int, host string) {
+		go func(i int, host string, fn uploaderFunc) {
 			defer wg.Done()
 			// Hxfile's 5 GB free cap: per-file skip, not a failure.
 			if host == "Hxfile" {
@@ -103,9 +116,9 @@ func (m *MastersUploader) Upload(filePath string) []UploadResult {
 					return
 				}
 			}
-			link, err := m.available[host](filePath, nil)
+			link, err := fn(filePath, nil)
 			results[i] = UploadResult{Host: host, DownloadLink: link, Error: err}
-		}(i, host)
+		}(i, host, fn)
 	}
 	wg.Wait()
 	return results

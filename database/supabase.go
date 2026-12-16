@@ -1194,12 +1194,45 @@ func (c *Client) DeleteOrphanedRecordings(orphanAge time.Duration) (int, error) 
 		}
 	}
 
+	// 2a. Dedicated-processing-node architecture: a recording row is written
+	// WITHOUT thumbnail/embed (and with zero upload_links) when the recording
+	// node hands the recording to the processing queue. Until the processing
+	// node finishes the job the row legitimately has none of those, for as
+	// long as the queue is backed up. Never treat a row that is on the
+	// processing queue as an orphan.
+	queued := map[string]bool{}
+	if len(candidates) > 0 {
+		names := make([]string, 0, len(candidates))
+		for _, rec := range candidates {
+			if rec.Filename != "" {
+				names = append(names, rec.Filename)
+			}
+		}
+		for start := 0; start < len(names); start += releaseBatchSize {
+			end := start + releaseBatchSize
+			if end > len(names) {
+				end = len(names)
+			}
+			var rows []struct {
+				Filename string `json:"filename"`
+			}
+			if err := c.get("/processing_queue?select=filename&filename=in.("+joinEscaped(names[start:end])+")", &rows); err == nil {
+				for _, r := range rows {
+					queued[r.Filename] = true
+				}
+			}
+		}
+	}
+
 	// 2b. For each candidate from a non-online instance, verify zero upload_links.
 	var orphanIDs []string
 	var orphanFiles []string
 	for _, rec := range candidates {
 		if rec.InstanceID != "" && online[rec.InstanceID] {
 			continue // owner node is alive — its pipeline still owns this row
+		}
+		if queued[rec.Filename] {
+			continue // waiting for / processed by the dedicated processing node
 		}
 		var links []UploadLink
 		err := c.get(fmt.Sprintf("/upload_links?select=id&recording_id=eq.%s&limit=1", rec.ID), &links)

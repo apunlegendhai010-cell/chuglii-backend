@@ -1,0 +1,16 @@
+name = "master-keeper"
+main = "src/index.js"
+compatibility_date = "2025-04-01"
+
+# Touch archive-tier (master) links stored journal-only in upload_journal so
+# activity-windowed archive hosts (Origrid 90d, Hxfile 180d) never expire them.
+# Free plan: 50 subrequests/invocation -> <=33 used per run. 6 crons/hour.
+# No cron trigger: the free plan allows 5 cron triggers per account and all
+# are in use. node-watchman calls /tick every 10 minutes instead.
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[vars]
+# SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are secrets (wrangler secret put)

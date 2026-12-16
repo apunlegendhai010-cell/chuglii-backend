@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/teacat/chaturbate-dvr/database"
 	"github.com/teacat/chaturbate-dvr/entity"
@@ -314,5 +315,80 @@ func TestRecordingUploadLinkIndexSeparatesRowsFromLinks(t *testing.T) {
 	}
 	if rpcHits != 1 {
 		t.Errorf("no-host RPC called %d time(s) for two reads inside the TTL, want 1", rpcHits)
+	}
+}
+
+// TestReconcileMissingUploadLinksSkipsMasterArchiveHosts verifies the
+// dedicated-processing-node guard: a recording that only has master-archive
+// journal successes (Uploadg / Origrid / Hxfile) is waiting for node-6 and
+// must NOT get those archive pages written into upload_links (the site would
+// render download pages as playback players).
+func TestReconcileMissingUploadLinksSkipsMasterArchiveHosts(t *testing.T) {
+	prevConfig, prevClient := Config, dbClient
+	cacheClear()
+	writePathMu.Lock()
+	writePathErr, writePathCheckedAt = nil, time.Time{}
+	writePathMu.Unlock()
+	defer func() {
+		Config, dbClient = prevConfig, prevClient
+		writePathMu.Lock()
+		writePathErr, writePathCheckedAt = nil, time.Time{}
+		writePathMu.Unlock()
+		cacheClear()
+	}()
+
+	const queuedName = "queued_2026-12-16_01-02-03.mp4"
+
+	var (
+		mu     sync.Mutex
+		posted []database.UploadLink
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ackWritePathProbe(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, noHostRPC):
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"filename": queuedName}})
+
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/upload_journal"):
+			_ = json.NewEncoder(w).Encode([]database.UploadJournal{
+				{FileHash: "h1", Filename: queuedName, Host: "Uploadg", Status: "success", Link: "https://uploadg.com/d/abc"},
+				{FileHash: "h1", Filename: queuedName, Host: "Origrid", Status: "success", Link: "https://origrid.io/d/def"},
+				{FileHash: "h1", Filename: queuedName, Host: "Hxfile", Status: "success", Link: "https://hxfile.co/ghi"},
+			})
+
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/recordings"):
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "rec-queued", "filename": queuedName}})
+
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/upload_links"):
+			_ = json.NewEncoder(w).Encode([]map[string]string{})
+
+		case strings.HasSuffix(r.URL.Path, "/upload_links"):
+			var link database.UploadLink
+			_ = json.NewDecoder(r.Body).Decode(&link)
+			mu.Lock()
+			posted = append(posted, link)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]database.UploadLink{link})
+
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	Config = &entity.Config{SupabaseURL: srv.URL, SupabaseAPIKey: "test-key"}
+	dbClient = nil
+
+	if restored := ReconcileMissingUploadLinks(); restored != 0 {
+		t.Fatalf("restored = %d, want 0 — master-archive links must never enter upload_links", restored)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(posted) != 0 {
+		t.Fatalf("posted %d upload_links from master-archive hosts: %v", len(posted), posted)
 	}
 }

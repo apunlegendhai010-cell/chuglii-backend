@@ -96,3 +96,19 @@ On failure: `processing_queue.status='failed'`, `error` recorded — retried up 
   recording-node stages (master upload → queue → local cleanup) → node-6 claimed
   the job, downloaded from Origrid, remuxed + thumbnails, uploaded to 10
   playback hosts, saved embed/thumbnails, marked `done` (159 s total).
+
+## Edge cases handled (review pass, 2026-12-16)
+
+| Risk | Handling |
+|---|---|
+| Orphan cleanup deleted queued recording rows (they are thumbnail/embed-less and link-less until node-6 finishes, and the recording node goes offline at session end) | `DeleteOrphanedRecordings` now consults `processing_queue` and skips every queued filename. Tests: `TestDeleteOrphanedRecordingsSkipsQueuedRecordings`. |
+| `ReconcileMissingUploadLinks` leaked master-archive links into `upload_links` (archive pages rendered as players) | Journal grouping skips `Uploadg` / `Origrid` / `Hxfile` (`isMasterArchiveHost`). Test: `TestReconcileMissingUploadLinksSkipsMasterArchiveHosts`. |
+| Retry after a partial master upload created duplicate archive copies | `MastersUploader.UploadTo(filePath, hosts)` + recording pipeline and orphan path only re-upload hosts not already `success` in the journal. |
+| Recording nodes still generated thumbnails for orphaned files (CPU burn, unused) | Orphan paths no longer call `GenerateThumbnailForFile`; dead orphan-metadata helpers that could write master links to `upload_links` deleted. |
+| Processor session timeout killed a job and counted it as a failed attempt | `workerLoop` releases the claim (`ReleaseProcessingJob`, attempt restored) when the session context ends; boot-time `RequeueProcessingJobs` recovers rows left in `processing` by a dead runner; stale-claim window 30 min. |
+| One slow/broken job blocked the whole queue | Worker pool (`PROCESSOR_WORKERS`, default 3) + per-job timeout (`PROCESSOR_JOB_TIMEOUT_MINUTES`, default 60) + panic recovery + scratch dir cleanup. `PROCESSOR_MAX_ATTEMPTS` default raised to 5. |
+| Processor resume after crash lost already-uploaded playback links | Processor now reads links from `LoadJournalByHash` (Supabase-merged, works across runners) instead of the runner-local journal only. |
+| Missing recording row failed only after downloading a multi-GB master | Row existence checked before download; fails fast. |
+| Master links (journal-only) never touched → Origrid 90d / Hxfile 180d inactivity risk | New worker `workers/master-keeper` touches due `upload_journal` master links and bumps `updated_at` (cron slot limit means node-watchman nudges it every 10 min on the +5 minute offset, separate invocation budget). |
+
+Hardware constraint: recording and processing run on GitHub Windows runners with work dirs on `D:` (`PROCESSOR_WORK_DIR=D:/videos`, scratch per job) to get 150+ GB of free disk.

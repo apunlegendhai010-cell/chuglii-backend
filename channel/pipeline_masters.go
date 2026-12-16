@@ -59,6 +59,20 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 		}
 	}
 
+	// Only upload to hosts that do not already have this content — retries
+	// after a partial success would otherwise create duplicate archive copies.
+	var hostsToUpload []string
+	for _, h := range avail {
+		if !done[h] {
+			hostsToUpload = append(hostsToUpload, h)
+		}
+	}
+	if len(hostsToUpload) == 0 {
+		ch.Info("master: %s already archived on %d host(s) per journal — skipping upload", filename, len(done))
+		ch.SetUploadProgress("", "", 0, 0, 0, 0, 0, "", nil)
+		return nil
+	}
+
 	fileSize := p.FileSize
 	if fileSize <= 0 {
 		if st, err := os.Stat(filePath); err == nil {
@@ -70,7 +84,19 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 	var mu2 sync.Mutex
 
 	err := DoWithRetry("master-upload-"+p.FileHash, func() error {
-		attempt := mu.Upload(filePath)
+		var attempt []uploader.UploadResult
+		mu2.Lock()
+		pending := make([]string, 0, len(hostsToUpload))
+		for _, h := range hostsToUpload {
+			if !done[h] {
+				pending = append(pending, h)
+			}
+		}
+		mu2.Unlock()
+		if len(pending) == 0 {
+			return nil
+		}
+		attempt = mu.UploadTo(filePath, pending)
 
 		// Journal every result immediately (success and failure) — the
 		// processing node reads the successful master links from the journal.
@@ -90,6 +116,9 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 				ch.Warn("master: [%s] %s: %v", r.Host, filename, r.Error)
 			} else {
 				ch.Info("master: [%s] archived — %s", r.Host, r.DownloadLink)
+				mu2.Lock()
+				done[r.Host] = true
+				mu2.Unlock()
 			}
 		}
 		mu2.Lock()
@@ -97,13 +126,9 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 		mu2.Unlock()
 
 		// Success = at least one archive host holds the file (new or prior).
+		mu2.Lock()
 		ok := len(done) > 0
-		for _, r := range attempt {
-			if r.Error == nil && r.DownloadLink != "" {
-				ok = true
-				done[r.Host] = true
-			}
-		}
+		mu2.Unlock()
 		if !ok {
 			return fmt.Errorf("all master archive hosts failed for %s", filename)
 		}

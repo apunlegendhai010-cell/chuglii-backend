@@ -97,8 +97,10 @@ jobs:
         shell: pwsh
         env:
           PROCESSOR_POLL_SECONDS: '20'
-          PROCESSOR_MAX_ATTEMPTS: '3'
+          PROCESSOR_MAX_ATTEMPTS: '5'
           PROCESSOR_RETRY_MINUTES: '10'
+          PROCESSOR_WORKERS: '3'
+          PROCESSOR_JOB_TIMEOUT_MINUTES: '60'
         run: |
           & .\chaturbate-dvr.exe --processor-mode --no-tunnel
           $code = $LASTEXITCODE

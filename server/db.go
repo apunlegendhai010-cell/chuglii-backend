@@ -1907,6 +1907,16 @@ func DeleteJournalByHash(fileHash string) error {
 // about, in releaseBatchSize-sized batches.
 //
 // Returns the number of links restored.
+// isMasterArchiveHost mirrors uploader.MasterHosts (duplicated as a literal
+// because the uploader package imports server). Master links stay journal-only.
+func isMasterArchiveHost(host string) bool {
+	switch host {
+	case "Uploadg", "Origrid", "Hxfile":
+		return true
+	}
+	return false
+}
+
 func ReconcileMissingUploadLinks() int {
 	client := GetDBClient()
 	if client == nil {
@@ -1948,6 +1958,14 @@ func ReconcileMissingUploadLinks() int {
 	order := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if e.Filename == "" || e.Host == "" || e.Link == "" {
+			continue
+		}
+		// Archive-tier (master) links are journal-only and must NEVER become
+		// playback upload_links (they are download pages, not players). A
+		// queued recording waiting for the processing node has zero playback
+		// links but a successful master journal entry — without this filter
+		// the reconcile sweep would leak Uploadg/Origrid/Hxfile into the site.
+		if isMasterArchiveHost(e.Host) {
 			continue
 		}
 		if _, ok := byFilename[e.Filename]; !ok {

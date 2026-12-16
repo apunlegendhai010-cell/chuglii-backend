@@ -52,6 +52,9 @@ func TestDeleteOrphanedRecordingsSkipsOnlineNodes(t *testing.T) {
 		case strings.HasSuffix(path, "/upload_links"):
 			// No links for any candidate → all pass the zero-links check.
 			w.Write([]byte(`[]`))
+		case strings.HasSuffix(path, "/processing_queue"):
+			// No queue rows in this scenario.
+			w.Write([]byte(`[]`))
 		default:
 			http.Error(w, "unexpected "+r.Method+" "+path, http.StatusInternalServerError)
 		}
@@ -105,4 +108,61 @@ func parseIDInFilter(u *url.URL) []string {
 		}
 	}
 	return out
+}
+
+// TestDeleteOrphanedRecordingsSkipsQueuedRecordings verifies the dedicated
+// processing node guard: a recording row written by a recording node is
+// intentionally thumbnail-less and embed-less until node-6 processes it. If
+// the recording node's session ends before processing completes, the row must
+// NOT be deleted as an orphan while it is still on processing_queue.
+func TestDeleteOrphanedRecordingsSkipsQueuedRecordings(t *testing.T) {
+	var deletedIDs []string
+	var queueQueries []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := r.URL.Path
+		switch {
+		case r.Method == "DELETE" && strings.HasSuffix(path, "/recordings"):
+			deletedIDs = parseIDInFilter(r.URL)
+			w.Write([]byte(`[]`))
+		case r.Method == "DELETE" && strings.HasSuffix(path, "/preview_images"):
+			w.Write([]byte(`[]`))
+		case strings.HasSuffix(path, "/nodes"):
+			w.Write([]byte(`[]`))
+		case r.Method == "GET" && strings.HasSuffix(path, "/recordings"):
+			if r.URL.Query().Get("thumbnail_url") == "is.null" {
+				json.NewEncoder(w).Encode([]Recording{
+					{ID: "rec-queued", Username: "alice", Filename: "alice_queued.mp4", InstanceID: "node-gone"},
+					{ID: "rec-truly-orphan", Username: "bob", Filename: "bob_orphan.mp4", InstanceID: "node-gone"},
+				})
+				return
+			}
+			w.Write([]byte(`[]`))
+		case strings.HasSuffix(path, "/processing_queue"):
+			queueQueries = append(queueQueries, r.URL.RawQuery)
+			// Return one row: only alice_queued.mp4 is queued.
+			w.Write([]byte(`[{"filename":"alice_queued.mp4"}]`))
+		case strings.HasSuffix(path, "/upload_links"):
+			w.Write([]byte(`[]`))
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+path, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{URL: srv.URL, APIKey: "test-key", client: srv.Client()}
+	deleted, err := c.DeleteOrphanedRecordings(30 * time.Minute)
+	if err != nil {
+		t.Fatalf("DeleteOrphanedRecordings: %v", err)
+	}
+	if len(queueQueries) == 0 {
+		t.Fatalf("expected the cleanup to consult processing_queue")
+	}
+	if deleted != 1 {
+		t.Fatalf("expected exactly 1 row deleted, got %d (%v)", deleted, deletedIDs)
+	}
+	if len(deletedIDs) != 1 || deletedIDs[0] != "rec-truly-orphan" {
+		t.Fatalf("expected only rec-truly-orphan to be deleted, got %v", deletedIDs)
+	}
 }

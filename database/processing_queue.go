@@ -36,10 +36,10 @@ type ProcessingJob struct {
 }
 
 // processingStaleClaim is how long a claimed-but-unfinished job may sit before
-// another processing session may take it over (the processor's session dies
-// with its runner; a job checked out by a dead runner must become claimable
-// again).
-const processingStaleClaim = 2 * time.Hour
+// another claim may take it over. Sessions hand over cleanly and requeue all
+// processing rows at boot, so this is only a safety net for an overlapping
+// claim.
+const processingStaleClaim = 30 * time.Minute
 
 // EnqueueProcessingJob inserts a recording into the processing queue.
 // Idempotent: an existing row for the same filename is left untouched
@@ -122,6 +122,31 @@ func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBac
 		// Another processor claimed it between our select and patch — try the next.
 	}
 	return nil, nil
+}
+
+// RequeueProcessingJobs moves every row stuck in status='processing' back to
+// 'pending'. Safe at processor-session boot: the processor workflow's
+// concurrency group guarantees only ONE processing session runs at a time, so
+// any processing row present at boot belongs to a dead session.
+func (c *Client) RequeueProcessingJobs() error {
+	return c.patch("/processing_queue?status=eq.processing", map[string]interface{}{
+		"status":     "pending",
+		"claimed_by": "",
+		"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
+	})
+}
+
+// ReleaseProcessingJob returns a claimed job to the queue without counting the
+// attempt as a failure (used when the session ends mid-job). prevAttempts is
+// the attempt count BEFORE this claim, so the counter is restored.
+func (c *Client) ReleaseProcessingJob(id string, prevAttempts int) error {
+	return c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(id)),
+		map[string]interface{}{
+			"status":     "pending",
+			"claimed_by": "",
+			"attempts":   prevAttempts,
+			"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
+		})
 }
 
 // CompleteProcessingJob marks a job done.

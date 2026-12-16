@@ -1149,6 +1149,18 @@ func runProcessorNode(c *cli.Context) error {
 			cfg.RetryBackoff = time.Duration(n) * time.Minute
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_WORKERS")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			cfg.Workers = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_JOB_TIMEOUT_MINUTES")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			cfg.JobTimeout = time.Duration(n) * time.Minute
+		}
+	}
 	// Session budget: a GitHub-hosted runner job is capped at ~6h, so stop
 	// cleanly a little before the deadline (the successor session picks up
 	// whatever is still queued in processing_queue).
