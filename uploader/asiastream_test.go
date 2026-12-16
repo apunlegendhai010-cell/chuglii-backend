@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestAsiaStreamDirectUploadEndToEnd pins the verified direct flow:
@@ -197,5 +198,95 @@ func TestAsiaStreamNoKeyFailsFast(t *testing.T) {
 	_, err := u.Upload(filepath.Join(t.TempDir(), "x.mp4"))
 	if err == nil || !strings.Contains(err.Error(), "not configured") {
 		t.Fatalf("expected not-configured error, got %v", err)
+	}
+}
+
+func TestAsiaStreamQuotaErrorIsNotReportedAsAllKeysExhausted(t *testing.T) {
+	oldAPI, oldEnv, oldChunks := asiaStreamAPIBase, os.Getenv("ASIASTREAM_API_KEY"), os.Getenv("ASIASTREAM_CHUNKS")
+	t.Cleanup(func() {
+		asiaStreamAPIBase = oldAPI
+		os.Setenv("ASIASTREAM_API_KEY", oldEnv)
+		os.Setenv("ASIASTREAM_CHUNKS", oldChunks)
+	})
+	os.Setenv("ASIASTREAM_API_KEY", "unit-test-key")
+	os.Setenv("ASIASTREAM_CHUNKS", "1")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":200,"msg":"You have reached the upload limit","result":[]}`))
+	}))
+	defer upstream.Close()
+	asiaStreamAPIBase = upstream.URL + "/api"
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "sample.mp4")
+	if err := os.WriteFile(p, []byte("fake video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u := NewAsiaStreamUploader()
+	_, err := u.Upload(p)
+	if err == nil {
+		t.Fatal("expected quota rejection")
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "all keys exhausted") {
+		t.Fatalf("valid key hitting quota must not report all keys exhausted: %v", err)
+	}
+	if !strings.Contains(err.Error(), "upload limit") {
+		t.Fatalf("error should preserve provider wording, got: %v", err)
+	}
+}
+
+func TestAsiaStreamRateLimitIsRetriedPerChunkNotAsQuota(t *testing.T) {
+	oldAPI, oldEnv, oldChunks, oldSize, oldWait := asiaStreamAPIBase, os.Getenv("ASIASTREAM_API_KEY"), os.Getenv("ASIASTREAM_CHUNKS"), asiaStreamChunkSize, asiaStreamWait
+	t.Cleanup(func() {
+		asiaStreamAPIBase = oldAPI
+		os.Setenv("ASIASTREAM_API_KEY", oldEnv)
+		os.Setenv("ASIASTREAM_CHUNKS", oldChunks)
+		asiaStreamChunkSize = oldSize
+		asiaStreamWait = oldWait
+	})
+	os.Setenv("ASIASTREAM_API_KEY", "unit-test-key")
+	os.Setenv("ASIASTREAM_CHUNKS", "2")
+	asiaStreamChunkSize = 4
+	asiaStreamWait = func(time.Duration) {}
+
+	attempts := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/api/transcode/upload-chunk") {
+			attempts++
+			if attempts == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"type":"error","message":"rate limit reached"}`))
+				return
+			}
+			w.Header().Set("X-Asia-Upload-Node", "eu1.asiastreampro.com")
+			_, _ = w.Write([]byte(`{"success":true,"chunkIndex":0}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/api/transcode/upload-finalize") {
+			_, _ = w.Write([]byte(`{"success":true,"videoId":"vid_x","status":"processing"}`))
+			return
+		}
+		http.Error(w, "unexpected", http.StatusNotFound)
+	}))
+	defer upstream.Close()
+	asiaStreamAPIBase = upstream.URL + "/api"
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "chunked.mp4")
+	if err := os.WriteFile(p, []byte("0123456789abcdef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u := NewAsiaStreamUploader()
+	link, err := u.Upload(p)
+	if err != nil {
+		t.Fatalf("transient per-chunk rate limit should be retried: %v", err)
+	}
+	if link == "" {
+		t.Fatal("expected a link after successful chunk retry")
+	}
+	if attempts < 2 {
+		t.Fatalf("expected the rate-limited chunk to be retried, attempts=%d", attempts)
 	}
 }

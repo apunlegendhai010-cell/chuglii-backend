@@ -50,6 +50,8 @@ import (
 var (
 	asiaStreamAPIBase   = "https://asiastreampro.com/api"
 	asiaStreamEmbedBase = "https://streamasia.live"
+	// asiaStreamWait is stubbed in tests so retry backoff never sleeps.
+	asiaStreamWait = time.Sleep
 )
 
 // asiaStreamDirectLimit: files above this size use the chunked transcode upload
@@ -138,7 +140,12 @@ func (u *AsiaStreamUploader) UploadWithProgress(filePath string, progress Progre
 	}
 
 	var lastErr error
+	keyCount := u.keys.count()
 	maxAttempts := 3
+	if keyCount > maxAttempts {
+		maxAttempts = keyCount
+	}
+	authFailures := 0
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
 			time.Sleep(uploadBackoff(attempt-2, lastErr))
@@ -178,26 +185,43 @@ func (u *AsiaStreamUploader) UploadWithProgress(filePath string, progress Progre
 		if bodyFullySent {
 			return "", lastErr
 		}
-		if isDoodStreamQuotaError(err) {
-			u.keys.rotateReason("storage quota full")
-			lastErr = nil
+		// Rate limiting must be checked BEFORE the broad quota matcher:
+		// "rate limit reached" contains "limit", which previously got
+		// misclassified as a storage quota, rotated a perfectly valid key and
+		// logged the misleading "storage quota full" / "all keys exhausted".
+		if isUploadRateLimited(err) {
+			if useChunked {
+				// sendChunk already retried this chunk with backoff; restarting
+				// a multi-GB chunked upload from byte zero only multiplies the
+				// throttling. Surface the real cause instead.
+				return "", fmt.Errorf("AsiaStream rate limited: %w", lastErr)
+			}
+			asiaStreamWait(uploadBackoff(attempt, err))
 			continue
+		}
+		if isDoodStreamQuotaError(err) {
+			u.keys.rotateReason("storage quota full: " + firstLine(err.Error()))
+			if keyCount > 1 {
+				continue
+			}
+			// A single valid key hitting a quota/limit is not "no working
+			// keys": surface the real provider message so the caller can
+			// classify/back off on the actual cause instead of falsely
+			// reporting all keys exhausted.
+			return "", fmt.Errorf("AsiaStream quota/limit: %w", lastErr)
 		}
 		if isDoodStreamAuthError(err) {
-			u.keys.rotateReason("authentication rejected")
-			lastErr = nil
-			continue
-		}
-		if isUploadRateLimited(err) {
-			time.Sleep(uploadBackoff(attempt, err))
-			lastErr = nil
-			continue
+			u.keys.rotateReason("authentication rejected: " + firstLine(err.Error()))
+			authFailures++
+			if keyCount > 1 && authFailures < keyCount {
+				continue
+			}
+			return "", fmt.Errorf("AsiaStream upload failed: all keys exhausted: %w", lastErr)
 		}
 	}
 
-	if lastErr == nil {
-		lastErr = fmt.Errorf("AsiaStream upload failed: all keys exhausted")
-	}
+	// Surface the real last cause (network error, 5xx, etc.), never a bogus
+	// "all keys exhausted".
 	return "", lastErr
 }
 
@@ -462,7 +486,7 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 // streaming from disk.
 func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks int, data []byte, onBytes func(int64), preferredNode string) (string, error) {
 	var buf bytes.Buffer
-	body, contentType, err := multipartBuffer(
+	_, contentType, err := multipartBuffer(
 		map[string]string{
 			"videoId":     videoID,
 			"chunkIndex":  strconv.Itoa(index),
@@ -474,12 +498,35 @@ func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks i
 	if err != nil {
 		return "", fmt.Errorf("multipart buffer: %w", err)
 	}
+	payload := append([]byte(nil), buf.Bytes()...)
 
+	const maxChunkAttempts = 4
+	var lastErr error
+	for attempt := 1; attempt <= maxChunkAttempts; attempt++ {
+		node, retryable, err := u.sendChunkOnce(key, index, payload, contentType, preferredNode)
+		if err == nil {
+			if onBytes != nil {
+				onBytes(int64(len(data)))
+			}
+			return node, nil
+		}
+		lastErr = err
+		if !retryable || attempt == maxChunkAttempts {
+			return "", lastErr
+		}
+		asiaStreamWait(uploadBackoff(attempt-1, err))
+	}
+	return "", lastErr
+}
+
+// sendChunkOnce posts one chunk once and reports whether a failure is
+// transient enough to retry the same chunk (never the whole multi-GB file).
+func (u *AsiaStreamUploader) sendChunkOnce(key string, index int, body []byte, contentType, preferredNode string) (string, bool, error) {
 	reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, "POST", asiaStreamAPIBase+"/transcode/upload-chunk", body)
+	req, err := http.NewRequestWithContext(reqCtx, "POST", asiaStreamAPIBase+"/transcode/upload-chunk", bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("create request: %w", err)
+		return "", false, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
 	req.Header.Set("Content-Type", contentType)
@@ -488,11 +535,11 @@ func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks i
 	if preferredNode != "" {
 		req.Header.Set("X-Preferred-Worker", preferredNode)
 	}
-	req.ContentLength = int64(buf.Len())
+	req.ContentLength = int64(len(body))
 
 	resp, err := u.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("do request: %w", err)
+		return "", true, fmt.Errorf("do request: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -500,7 +547,12 @@ func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks i
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("chunk %d failed with status %d: %s", index, resp.StatusCode, string(b))
+		chunkErr := fmt.Errorf("chunk %d failed with status %d: %s", index, resp.StatusCode, string(b))
+		retryable := resp.StatusCode == http.StatusRequestTimeout ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= 500 ||
+			isUploadRateLimited(chunkErr)
+		return node, retryable, chunkErr
 	}
 
 	var chunkResp struct {
@@ -510,16 +562,13 @@ func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks i
 		TotalChunks int  `json:"totalChunks"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&chunkResp); err != nil {
-		return "", fmt.Errorf("decode chunk response: %w", err)
+		// A truncated proxy response is worth one more try on the same chunk.
+		return node, true, fmt.Errorf("decode chunk response: %w", err)
 	}
 	if !chunkResp.Success {
-		return "", fmt.Errorf("chunk %d rejected by server", index)
+		return node, false, fmt.Errorf("chunk %d rejected by server", index)
 	}
-
-	if onBytes != nil {
-		onBytes(int64(len(data)))
-	}
-	return node, nil
+	return node, false, nil
 }
 
 // finalizeChunked tells the server to assemble the chunks.
