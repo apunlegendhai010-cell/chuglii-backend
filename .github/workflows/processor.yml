@@ -37,7 +37,7 @@ jobs:
       MINI_ENV: ${{ secrets.MINI_ENV }}
       PROCESSOR_MODE: 'true'
       NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
-      PROCESSOR_WORK_DIR: 'D:\videos'
+      PROCESSOR_WORK_DIR: 'D:/videos'
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -63,7 +63,7 @@ jobs:
         run: |
           if ([string]::IsNullOrWhiteSpace($env:MINI_ENV)) { Write-Warning "MINI_ENV secret is empty" }
           $text = ($env:MINI_ENV -replace "`r`n", "`n")
-          [System.IO.File]::WriteAllText("$PWD\.env", $text, (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllText("$PWD/.env", $text, (New-Object System.Text.UTF8Encoding($false)))
           Write-Host "[.env] written ($($text.Length) chars)"
 
       - name: Setup Go
@@ -75,22 +75,22 @@ jobs:
       - name: Install FFmpeg
         shell: pwsh
         run: |
-          $ff = "C:\ProgramData\chocolateyinfmpeg.exe"
+          $ff = 'C:/ProgramData/chocolatey/bin/ffmpeg.exe'
           if (-not (Test-Path $ff)) {
             choco install ffmpeg -y --no-progress
           }
-          if (Test-Path "C:\ProgramData\chocolateyin") {
-            echo "C:\ProgramData\chocolateyin" >> $env:GITHUB_PATH
+          if (Test-Path 'C:/ProgramData/chocolatey/bin') {
+            echo 'C:/ProgramData/chocolatey/bin' >> $env:GITHUB_PATH
           }
           & $ff -version | Select-Object -First 1
 
       - name: Build processor binary
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path D:\videos | Out-Null
+          New-Item -ItemType Directory -Force -Path D:/videos | Out-Null
           go build -o chaturbate-dvr.exe .
           if (-not (Test-Path chaturbate-dvr.exe)) { throw "build produced no binary" }
-          Write-Host "built $(Get-Item chaturbate-dvr.exe | Select-Object -ExpandProperty Length) bytes"
+          Write-Host "built $((Get-Item chaturbate-dvr.exe).Length) bytes"
 
       - name: Run processing node
         shell: pwsh
