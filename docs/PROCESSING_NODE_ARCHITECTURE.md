@@ -199,3 +199,19 @@ VikingFile, Streamain, AsiaStream.
 - Now pages through `/file-entries?per_page=100&page=N` and selects the entry whose
   `name` equals the recording filename (exact match), erroring if not found. The
   account-scoped ticket race is also mitigated by serializing Uploadg downloads.
+
+### Image-host cleanup from the same log (run 49755070364)
+
+- **ImgBB / ImgChest / ImgPile** — the keys in `MINI_ENV` and the central Supabase
+  `upload_host_keys` store were corrupted PowerShell fragments (`) { $e...`, same value
+  for all three), so every thumbnail asset got 401/400. The three keys were removed from
+  `MINI_ENV` (all node repos) and the central store (empty lists; `managed=true` keeps
+  env from reseeding them). No valid keys exist for these hosts right now.
+- **Catbox** — returns HTTP 412 "Invalid uploader" for every upload (proxy, direct, with
+  and without userhash; verified live). Added a 60-minute breaker after that rejection
+  so each session stops retrying it per asset; Pixhost remains the working primary.
+- **Imgbox** — token endpoint returns HTTP 500 (known multi-week outage); the existing
+  circuit breaker opens after 3 asset failures and skips it for 15 minutes.
+- Working thumbnail/preview hosts: Pixhost (primary) and the freeimage host path;
+  all 10 playback video hosts verified working on completed jobs (including re-enabled
+  VOE.sx, Streamain, AsiaStream).

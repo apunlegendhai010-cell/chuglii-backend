@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/teacat/chaturbate-dvr/server"
@@ -18,6 +19,28 @@ import (
 // No API key required — anonymous uploads are supported.
 // When a CatboxProxyURL is configured, uploads are routed through
 // the proxy Cloudflare Worker instead of going directly to catbox.moe.
+// catboxRejectUntil short-circuits Catbox for a while after the service
+// rejects uploads with HTTP 412 "Invalid uploader" (observed live 2026-12-16
+// from both residential and proxy egress, with and without a userhash —
+// the service starts rejecting an uploader/IP class globally). Without this
+// every thumbnail asset spent ~10s in retries and logged 3 failures.
+var (
+	catboxRejectMu    sync.Mutex
+	catboxRejectUntil time.Time
+)
+
+func catboxRecentlyRejected() bool {
+	catboxRejectMu.Lock()
+	defer catboxRejectMu.Unlock()
+	return time.Now().Before(catboxRejectUntil)
+}
+
+func catboxMarkRejected() {
+	catboxRejectMu.Lock()
+	catboxRejectUntil = time.Now().Add(60 * time.Minute)
+	catboxRejectMu.Unlock()
+}
+
 type CatboxUploader struct {
 	client   *http.Client
 	proxyURL string
@@ -67,6 +90,10 @@ func (u *CatboxUploader) Upload(filePath string) (string, error) {
 	}
 	defer release()
 
+	if catboxRecentlyRejected() {
+		return "", fmt.Errorf("catbox: skipped — uploader rejected (HTTP 412 Invalid uploader) recently")
+	}
+
 	var lastErr error
 
 	for attempt := 0; attempt < 3; attempt++ {
@@ -102,6 +129,9 @@ func (u *CatboxUploader) Upload(filePath string) (string, error) {
 		return "", err
 	}
 
+	if lastErr != nil && strings.Contains(lastErr.Error(), "Invalid uploader") {
+		catboxMarkRejected()
+	}
 	return "", fmt.Errorf("catbox: all 3 attempts failed, last: %w", lastErr)
 }
 
