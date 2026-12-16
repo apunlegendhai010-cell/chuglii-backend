@@ -71,15 +71,6 @@ jobs:
           [System.IO.File]::WriteAllText("$PWD/.env", $text, (New-Object System.Text.UTF8Encoding($false)))
           Write-Host "[.env] written ($($text.Length) chars)"
 
-      # Go 1.26.0 is not preinstalled on the runner image; cache the extracted
-      # toolchain so setup-go skips its ~25s download/extract on later sessions.
-      - name: Cache Go toolchain
-        id: cache-gotoolchain
-        uses: actions/cache@v4
-        with:
-          path: C:/hostedtoolcache/windows/go
-          key: go-toolchain-win64-1.26.0
-
       - name: Cache Go modules
         id: cache-gomod
         uses: actions/cache@v4
@@ -102,13 +93,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-
-      - name: Save Go toolchain cache
-        if: steps.cache-gotoolchain.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: C:/hostedtoolcache/windows/go
-          key: go-toolchain-win64-1.26.0
 
       # Cache the real FFmpeg/FFprobe binaries across sessions (choco install
       # takes ~22s every boot otherwise). Note: do NOT copy the chocolatey
