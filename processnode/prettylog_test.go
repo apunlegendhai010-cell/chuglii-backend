@@ -36,6 +36,13 @@ func TestFormatPrettyLineStatsAndPaths(t *testing.T) {
 	if !strings.Contains(done, "DONE") || !strings.Contains(done, "[w1]") {
 		t.Errorf("done formatting wrong: %s", done)
 	}
+	queue := formatPrettyLine("11:35:54 INFO [node-6] queue: pending=89 processing=5 failed=13 done=22")
+	if strings.Contains(queue, ansiRed) {
+		t.Errorf("queue stats should not be red: %q", queue)
+	}
+	if dup := formatPrettyLine("11:35:34 INFO processing: [LuluStream] uploaded — https://x"); dup != "" {
+		t.Errorf("duplicate host done line should be suppressed: %q", dup)
+	}
 	w := &prettyLogWriter{w: &bytes.Buffer{}}
 	if _, err := w.Write([]byte("10:50:05 INFO [node-6/w1] job demo.mp4 done\n")); err != nil {
 		t.Fatal(err)

@@ -111,7 +111,8 @@ func formatPrettyLine(raw string) string {
 	// Noise that never helps at a glance.
 	if strings.Contains(line, "Pixhost response:") ||
 		strings.Contains(line, "[DEBUG] saveJSONSetting") ||
-		strings.Contains(line, "Uploading thumbnail to Pixhost.to:") {
+		strings.Contains(line, "Uploading thumbnail to Pixhost.to:") ||
+		plHostDoneRe.MatchString(line) {
 		return ""
 	}
 	ts := ""
@@ -138,9 +139,6 @@ func formatPrettyLine(raw string) string {
 	}
 	if m := plDoneRe.FindStringSubmatch(line); len(m) == 3 {
 		return fmt.Sprintf("%s%s %-4s %s", prefix, clr(ansiGreen+ansiBold, "DONE "), "["+m[1]+"]", clr(ansiBold, m[2]))
-	}
-	if m := plHostDoneRe.FindStringSubmatch(line); len(m) == 3 {
-		return fmt.Sprintf("%s%s %-14s %s", prefix, clr(ansiGreen, "OK"), m[1], m[2])
 	}
 	if m := plUploadOKRe.FindStringSubmatch(line); len(m) == 4 {
 		return fmt.Sprintf("%s%s %-14s %s  %s", prefix, clr(ansiGreen, "OK"), m[1], clr(ansiDim, m[2]), m[3])
@@ -181,7 +179,7 @@ func formatPrettyLine(raw string) string {
 	if strings.Contains(line, "uploading to ") && strings.Contains(line, "playback hosts") {
 		return prefix + clr(ansiBlue+ansiBold, "UPLOAD") + " " + cleanProcessing(line)
 	}
-	if strings.Contains(line, "[thumb] preview") {
+	if strings.Contains(line, "[thumb]") {
 		return prefix + clr(ansiDim, line)
 	}
 
@@ -195,14 +193,14 @@ func formatPrettyLine(raw string) string {
 		return prefix + clr(ansiYellow, line)
 	case strings.HasPrefix(upper, "INFO "):
 		msg := cleanProcessing(strings.TrimPrefix(line, "INFO "))
-		if strings.Contains(strings.ToLower(msg), "failed") || strings.Contains(strings.ToLower(msg), "error") {
+		if failureish(msg) {
 			return prefix + clr(ansiRed, "ERROR ") + clr(ansiRed, msg)
 		}
 		return prefix + clr(ansiCyan, "INFO  ") + msg
 	}
 	low := strings.ToLower(line)
 	switch {
-	case strings.Contains(low, "failed") || strings.Contains(low, "error"):
+	case failureish(low):
 		return prefix + clr(ansiRed, line)
 	case strings.Contains(low, "warn"):
 		return prefix + clr(ansiYellow, line)
@@ -217,6 +215,24 @@ func cleanProcessing(line string) string {
 	line = strings.TrimPrefix(line, "INFO ")
 	line = strings.TrimPrefix(line, "processing: ")
 	return line
+}
+
+// failureish reports whether a message should be shown in red without
+// treating counted stats such as "failed=13" as an error.
+func failureish(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if strings.Contains(low, "error") {
+		return true
+	}
+	for _, needle := range []string{" failed ", " failed:", " failed(", " failed", "failure"} {
+		if i := strings.Index(low, needle); i >= 0 {
+			if needle == " failed" && i+len(needle) < len(low) && low[i+len(needle)] == '=' {
+				continue
+			}
+			return true
+		}
+	}
+	return strings.HasSuffix(low, " failed")
 }
 
 // formatJobStats renders the machine-friendly processing-stats line as a
@@ -236,7 +252,11 @@ func formatJobStats(line string) string {
 	size := kv["size_mb"]
 	if size != "" {
 		if f := parseFloat(size); f > 0 {
-			size = fmt.Sprintf("%.2f GB", f/1024)
+			if f >= 1024 {
+				size = fmt.Sprintf("%.2f GB", f/1024)
+			} else {
+				size = fmt.Sprintf("%.0f MB", f)
+			}
 		}
 	}
 	dur := func(ms string) string { return formatMillis(parseInt64(ms)) }
