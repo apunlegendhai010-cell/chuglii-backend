@@ -35,6 +35,7 @@ jobs:
       contents: read
       actions: write
     env:
+      GOCACHE: ${{ github.workspace }}/.gocache
       MINI_ENV: ${{ secrets.MINI_ENV }}
       PROCESSOR_MODE: 'true'
       REFRESH_COOKIES: 'false'
@@ -70,23 +71,44 @@ jobs:
           [System.IO.File]::WriteAllText("$PWD/.env", $text, (New-Object System.Text.UTF8Encoding($false)))
           Write-Host "[.env] written ($($text.Length) chars)"
 
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: .gocache
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum', '**/*.go') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-build-${{ runner.os }}-
+
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
 
+      # Cache the FFmpeg/FFprobe binaries across sessions (choco install takes
+      # ~22s every boot otherwise). The cache is populated on the first run.
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: C:/ffmpeg-bin
+          key: ffmpeg-win64-choco-v1
+
       - name: Install FFmpeg
         shell: pwsh
         run: |
-          $ff = 'C:/ProgramData/chocolatey/bin/ffmpeg.exe'
-          if (-not (Test-Path $ff)) {
-            choco install ffmpeg -y --no-progress
+          $dir = 'C:/ffmpeg-bin'
+          if (-not (Test-Path "$dir/ffmpeg.exe")) {
+            $choco = 'C:/ProgramData/chocolatey/bin'
+            if (-not (Test-Path "$choco/ffmpeg.exe")) {
+              choco install ffmpeg -y --no-progress
+            }
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Copy-Item "$choco/ffmpeg.exe", "$choco/ffprobe.exe" $dir -Force
           }
-          if (Test-Path 'C:/ProgramData/chocolatey/bin') {
-            echo 'C:/ProgramData/chocolatey/bin' >> $env:GITHUB_PATH
-          }
-          & $ff -version | Select-Object -First 1
+          echo $dir >> $env:GITHUB_PATH
+          & "$dir/ffmpeg.exe" -version | Select-Object -First 1
+          & "$dir/ffprobe.exe" -version | Select-Object -First 1
 
       - name: Build processor binary
         shell: pwsh

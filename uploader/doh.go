@@ -141,6 +141,14 @@ func resolvePublicIPs(ctx context.Context, host string) ([]net.IP, error) {
 	return ips, nil
 }
 
+// DohDialContext is an http.Transport DialContext that dials the public IPs
+// a host's DoH records point at, bypassing a locally blackholed system DNS
+// (see dohDialContext). Exported for the processnode master downloaders,
+// which face the same poisoned-DNS networks the uploaders do.
+func DohDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dohDialContext(ctx, network, addr)
+}
+
 // dohDialContext is an http.Transport DialContext that dials the public IPs
 // from resolvePublicIPs. The Transport still performs the TLS handshake with
 // the original hostname as SNI (and certificate verification against it).
