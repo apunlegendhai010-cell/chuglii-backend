@@ -1174,7 +1174,31 @@ func runProcessorNode(c *cli.Context) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("PROCESSOR_COMPRESS")); v != "" {
 		low := strings.ToLower(v)
-		cfg.Compress = low == "1" || low == "true" || low == "yes"
+		switch low {
+		case "0", "false", "no", "off":
+			cfg.CompressMode = "off"
+		case "1", "true", "yes", "on":
+			cfg.CompressMode = "always"
+		default:
+			cfg.CompressMode = low // auto / auto-like
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_MAX_HEIGHT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxHeight = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_MAX_BITRATE_KBPS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.MaxBitrateKbps = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_AUDIO_BITRATE")); v != "" {
+		cfg.AudioBitrate = v
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_LOUDNORM")); v != "" {
+		low := strings.ToLower(v)
+		cfg.Loudnorm = low == "1" || low == "true" || low == "yes"
 	}
 	if v := strings.TrimSpace(os.Getenv("PROCESSOR_CRF")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {

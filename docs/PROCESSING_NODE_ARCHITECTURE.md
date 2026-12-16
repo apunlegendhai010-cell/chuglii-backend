@@ -251,11 +251,29 @@ Implemented in the processor worker without changing the recorder/queue contract
    for the same `file_hash`; `upload_journal` per-hash entries already skip hosts
    that succeeded; merged-segment names (`*.mp4.merged.mp4`) are normalized to
    `*.mp4` for the processed file.
-8. **Optional compression** — `PROCESSOR_COMPRESS=true` switches ffmpeg from stream
-   copy to x264 CRF transcode (`PROCESSOR_CRF=23`, `PROCESSOR_COMPRESS_PRESET=veryfast`,
-   AAC 128k). Off by default.
-9. **Corrupt-stream guard** — ffprobe duration validation runs on the remuxed output
-   and on the fallback raw master against the queued duration (tolerance max(60s, 35%)).
-   If both fail validation the job fails instead of uploading a truncated/corrupt video.
+8. **Media pipeline — auto compression + A/V sync repair** (`processnode/media.go`):
+   ffprobe the raw master, then choose:
+   - `PROCESSOR_COMPRESS=auto` (default): stream-copy faststart remux when the source is
+     already H.264 / yuv420p / AAC stereo within the resolution bitrate cap
+     (360p 1M, 480p 1.5M, 720p 2.5M, 1080p 4M); otherwise transcode.
+   - `always`/`on`/`1`: force transcode. `off`/`false`/`0`: stream-copy only.
+   Transcode = libx264 High, yuv420p, CRF 23, preset veryfast, maxrate/bufsize at the
+   resolution cap, downscale only if height > `PROCESSOR_MAX_HEIGHT` (1080, lanczos,
+   no upscaling), AAC stereo 48 kHz 128k (`PROCESSOR_AUDIO_BITRATE`), optional
+   `PROCESSOR_LOUDNORM=true` (single-pass EBU R128 -16 LUFS).
+   Sync repair: probe start-time skew (>0.25s) and audio/video duration mismatch
+   (>1.5s / 1%) selects transcode; the audio chain runs
+   `aresample=async=1:first_pts=0` to absorb drift/timestamp gaps from merged
+   recording segments, and both paths use `-fflags +genpts`,
+   `-avoid_negative_ts make_zero`, `-max_muxing_queue_size 4096`, `+faststart`.
+   A failed encode retries once with `-err_detect ignore_err`/`+discardcorrupt`;
+   a compressed output larger than the source is discarded in favour of the source.
+   Encoder choices follow community consensus: H.264 + AAC + yuv420p for universal
+   playback, CRF 23 + faststart, H.265/AV1 only when devices support them
+   (Tdarr/Unmanic/FileFlows pipelines, FFmpeg H.264 encoding guides).
+9. **Corrupt-stream guard** — ffprobe validation runs on the produced video (video
+   stream present, duration vs queued duration tolerance max(60s, 35%), audio/video
+   stream duration within max(2s, 2%)) and on the fallback raw master. If both fail
+   validation the job fails instead of uploading a truncated/corrupt video.
 10. **Disk guard** — workers check free space on `PROCESSOR_WORK_DIR` before claiming;
     below `PROCESSOR_MIN_FREE_GB` (default 20 GB) they pause claims and log a warning.

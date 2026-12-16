@@ -55,11 +55,17 @@ type Config struct {
 	JobTimeout time.Duration
 	// MinFreeGB pauses claiming when the work volume has less free space.
 	MinFreeGB int
-	// Compress opts into a light x264 transcode instead of stream-copy remux
-	// (default off: remux is fast and lossless; compression is CPU-heavy).
-	Compress bool
-	CRF      int
-	Preset   string
+	// CompressMode controls the video pipeline: "auto" (default) transcodes
+	// only when the source is not web-ready H.264/AAC or is above the bitrate
+	// cap, "always" forces the x264 CRF transcode, "off" only stream-copies.
+	CompressMode   string
+	Compress       bool // legacy alias: true → always
+	CRF            int
+	Preset         string
+	MaxHeight      int
+	MaxBitrateKbps int // 0 = auto cap by resolution
+	AudioBitrate   string
+	Loudnorm       bool
 	// CacheKeepGB bounds the retained raw-master cache (resume + same-hash
 	// dedup). Partial .part files are kept for resume regardless.
 	CacheKeepGB int
@@ -83,8 +89,11 @@ func DefaultConfig() Config {
 		Workers:      3,
 		JobTimeout:   60 * time.Minute,
 		MinFreeGB:    20,
+		CompressMode: "auto",
 		CRF:          23,
 		Preset:       "veryfast",
+		MaxHeight:    1080,
+		AudioBitrate: "128k",
 		CacheKeepGB:  15,
 		RecoverAfter: time.Hour,
 		BacklogAlert: 25,
@@ -358,18 +367,16 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	}
 	processedPath := filepath.Join(procDir, normalizeOutputName(filename))
 	remuxStart := time.Now()
-	remuxErr := ffmpegProcess(ctx, rawPath, processedPath, cfg, warnf)
-	if remuxErr == nil {
-		if verr := validateMediaDuration(processedPath, rec.Duration); verr != nil {
-			warnf("processing: ffmpeg output failed validation for %s: %v", filename, verr)
-			remuxErr = verr
-		}
-	}
-	if remuxErr != nil {
+	prepPath, prepErr := prepareVideo(ctx, rawPath, processedPath, rec.Duration, cfg, logf, warnf)
+	if prepErr == nil && prepPath != "" {
+		processedPath = prepPath
+	} else {
 		// Non-fatal fallback to the original master, but the master itself must
 		// not be obviously truncated/corrupt.
-		warnf("processing: ffmpeg remux failed for %s: %v — using the original file", filename, remuxErr)
-		os.Remove(processedPath)
+		warnf("processing: video processing failed for %s: %v — using the original file", filename, prepErr)
+		if processedPath != rawPath {
+			os.Remove(processedPath)
+		}
 		if verr := validateMediaDuration(rawPath, rec.Duration); verr != nil {
 			return fmt.Errorf("master media invalid for %s: %w", filename, verr)
 		}
