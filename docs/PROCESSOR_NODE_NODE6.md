@@ -1,3 +1,10 @@
+> **2026-12-16:** the dedicated processing node's job is now the main
+> post-recording pipeline — see `docs/PROCESSING_NODE_ARCHITECTURE.md`.
+> Recording nodes archive to the master hosts only and enqueue
+> `processing_queue`; node-6 downloads the master, ffmpeg-processes it and
+> uploads to every playback host. The dormant re-mastering loop below is kept
+> for reference.
+
 # node-6 — Dormant Dedicated Processor (Phase 4)
 
 Part of the master-archive plan (see `UPLOAD_HOST_RESEARCH_2026-12-15.md`).
