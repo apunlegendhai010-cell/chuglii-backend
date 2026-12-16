@@ -15,11 +15,11 @@ import (
 // GitHub Actions renders ANSI colours and `::notice::` / `::warning::`
 // workflow commands, so the processor routes the standard `log` package
 // through a small formatter that:
-//   - aligns coloured level tags (INFO / WARN / ERROR / DONE / PLAN ...)
-//   - strips long Windows scratch paths down to the bare filename
-//   - collapses noisy debug lines (Pixhost raw response, breaker skips)
-//   - turns `processing-stats:` into a readable one-line job summary
-//   - emits GitHub annotations for boot and failed jobs.
+//   - aligns coloured level tags (CLAIM / DONE / MASTER / PLAN / UPLOAD ...)
+//   - strips long Windows scratch/cache paths down to a short name
+//   - removes noisy debug lines (Pixhost raw response, saveJSONSetting, ...)
+//   - turns `processing-stats:` into a compact one-line job summary
+//   - emits a GitHub notice for the boot card.
 //
 // EnablePrettyLogging is only called in processor mode; recording nodes keep
 // their existing plain logs.
@@ -39,10 +39,19 @@ const (
 func clr(code, s string) string { return code + s + ansiReset }
 
 var (
-	plTimeRe    = regexp.MustCompile(`^(\d{2}:\d{2}:\d{2}) (.*)$`)
-	plScratchRe = regexp.MustCompile(`[A-Za-z]:\\videos\\scratch\\[0-9a-fA-F-]{36}\\(?:processed\\)?`)
-	plCacheRe   = regexp.MustCompile(`[A-Za-z]:\\videos\\cache\\[0-9a-fA-F]{64}\.mp4`)
-	plPathRe    = regexp.MustCompile(`[A-Za-z]:\\videos\\scratch\\[^\s]+\\`)
+	plTimeRe      = regexp.MustCompile(`^(?:\d{4}/\d{2}/\d{2} )?(\d{2}:\d{2}:\d{2}) (.*)$`)
+	plScratchRe   = regexp.MustCompile(`[A-Za-z]:\\videos\\scratch\\[0-9a-fA-F-]{36}\\(?:processed\\)?`)
+	plCacheRe     = regexp.MustCompile(`[A-Za-z]:\\videos\\cache\\([0-9a-fA-F]{8})[0-9a-fA-F]{56}\.mp4`)
+	plClaimRe     = regexp.MustCompile(`\[[^\]]*/(w\d+)\] claimed job (.+?) \(attempt (\d+)/(\d+)\)`)
+	plDoneRe      = regexp.MustCompile(`\[[^\]]*/(w\d+)\] job (.+?) done$`)
+	plHostDoneRe  = regexp.MustCompile(`processing: \[([^\]]+)\] uploaded — (.*)$`)
+	plUploadOKRe  = regexp.MustCompile(`upload: (\S+) successful for (\S+): (.*)$`)
+	plStartRe     = regexp.MustCompile(`upload: starting (\S+) upload for (.*)$`)
+	plThumbDoneRe = regexp.MustCompile(`Thumbnail uploaded to (\S+): (.*)$`)
+	plProcessedRe = regexp.MustCompile(`processing: (\S+) processed \(([^)]+)\)$`)
+	plSavedRe     = regexp.MustCompile(`processing: (\S+) uploaded to (.+)$`)
+	plReleaseRe   = regexp.MustCompile(`session ending mid-job for (\S+)`)
+	plFailedRe    = regexp.MustCompile(`job (\S+) failed`)
 )
 
 type prettyLogWriter struct {
@@ -99,8 +108,10 @@ func formatPrettyLine(raw string) string {
 	if line == "" {
 		return ""
 	}
-	// Collapse noise.
-	if strings.Contains(line, "Pixhost response:") {
+	// Noise that never helps at a glance.
+	if strings.Contains(line, "Pixhost response:") ||
+		strings.Contains(line, "[DEBUG] saveJSONSetting") ||
+		strings.Contains(line, "Uploading thumbnail to Pixhost.to:") {
 		return ""
 	}
 	ts := ""
@@ -108,8 +119,7 @@ func formatPrettyLine(raw string) string {
 		ts, line = m[1], m[2]
 	}
 	line = plScratchRe.ReplaceAllString(line, "")
-	line = plCacheRe.ReplaceAllString(line, "<'cached master'>")
-	line = plPathRe.ReplaceAllString(line, "")
+	line = plCacheRe.ReplaceAllString(line, "cache/$1.mp4")
 	line = strings.ReplaceAll(line, "D:\\videos\\", "videos\\")
 
 	prefix := ""
@@ -117,75 +127,95 @@ func formatPrettyLine(raw string) string {
 		prefix = clr(ansiDim, ts) + " "
 	}
 
-	// Structured job summary line.
+	// Structured job summary.
 	if strings.Contains(line, "processing-stats:") {
 		return prefix + formatJobStats(line)
 	}
 
-	// Job lifecycle lines.
-	if strings.Contains(line, "claimed job ") {
-		worker := ""
-		if i := strings.Index(line, "/w"); i >= 0 {
-			if j := strings.Index(line[i:], "]"); j > 0 {
-				worker = "[" + line[i+1:i+j] + "]"
-			}
+	// Worker lifecycle + host results (matched before generic INFO handling).
+	if m := plClaimRe.FindStringSubmatch(line); len(m) == 5 {
+		return fmt.Sprintf("%s%s %-4s %s %s", prefix, clr(ansiCyan+ansiBold, "CLAIM"), "["+m[1]+"]", clr(ansiBold, m[2]), clr(ansiDim, "attempt "+m[3]+"/"+m[4]))
+	}
+	if m := plDoneRe.FindStringSubmatch(line); len(m) == 3 {
+		return fmt.Sprintf("%s%s %-4s %s", prefix, clr(ansiGreen+ansiBold, "DONE "), "["+m[1]+"]", clr(ansiBold, m[2]))
+	}
+	if m := plHostDoneRe.FindStringSubmatch(line); len(m) == 3 {
+		return fmt.Sprintf("%s%s %-14s %s", prefix, clr(ansiGreen, "OK"), m[1], m[2])
+	}
+	if m := plUploadOKRe.FindStringSubmatch(line); len(m) == 4 {
+		return fmt.Sprintf("%s%s %-14s %s  %s", prefix, clr(ansiGreen, "OK"), m[1], clr(ansiDim, m[2]), m[3])
+	}
+	if m := plStartRe.FindStringSubmatch(line); len(m) == 3 {
+		path := m[2]
+		if i := strings.LastIndexAny(path, "\\/"); i >= 0 {
+			path = path[i+1:]
 		}
-		name := afterToken(line, "claimed job ")
-		return fmt.Sprintf("%s%s %-6s %s %s", prefix, clr(ansiCyan, "CLAIM"), worker, clr(ansiBold, name), clr(ansiDim, afterToken(line, "(attempt")))
+		return fmt.Sprintf("%s%s %-14s %s", prefix, clr(ansiDim, "start"), m[1], clr(ansiDim, path))
 	}
-	if m := regexp.MustCompile(`job (\S+) done$`).FindStringSubmatch(line); len(m) == 2 {
-		return fmt.Sprintf("%s%s %s", prefix, clr(ansiGreen+ansiBold, "DONE "), clr(ansiBold, m[1]))
+	if m := plThumbDoneRe.FindStringSubmatch(line); len(m) == 3 {
+		return fmt.Sprintf("%s%s %-8s %s", prefix, clr(ansiDim, "THUMB"), m[1], clr(ansiDim, m[2]))
 	}
+	if m := plProcessedRe.FindStringSubmatch(line); len(m) == 3 {
+		return fmt.Sprintf("%s%s %s  %s", prefix, clr(ansiCyan, "PACK "), clr(ansiBold, m[1]), clr(ansiDim, m[2]))
+	}
+	if m := plSavedRe.FindStringSubmatch(line); len(m) == 3 {
+		return fmt.Sprintf("%s%s %s  %s", prefix, clr(ansiGreen+ansiBold, "SAVED"), clr(ansiBold, m[1]), clr(ansiGreen, m[2]))
+	}
+	if m := plReleaseRe.FindStringSubmatch(line); len(m) == 2 {
+		return fmt.Sprintf("%s%s %s — released to queue", prefix, clr(ansiYellow, "RELEASE"), clr(ansiBold, m[1]))
+	}
+	if m := plFailedRe.FindStringSubmatch(line); len(m) == 2 {
+		return fmt.Sprintf("%s%s %s", prefix, clr(ansiBold+ansiRed, "FAIL "), clr(ansiRed, line))
+	}
+
+	// Processing milestones.
 	if strings.Contains(line, "master ready") {
-		return prefix + clr(ansiBlue, "MASTER ") + strings.TrimPrefix(line, "processing: ")
+		return prefix + clr(ansiBlue+ansiBold, "MASTER") + " " + cleanProcessing(line)
 	}
 	if strings.Contains(line, "video plan:") {
-		return prefix + clr(ansiCyan, "PLAN  ") + strings.TrimPrefix(line, "processing: video plan: ")
+		return prefix + clr(ansiCyan+ansiBold, "PLAN  ") + " " + cleanProcessing(line)
 	}
-	if strings.Contains(line, "download progress") {
-		return prefix + clr(ansiDim, "DL    ") + strings.TrimPrefix(line, "processing: ")
-	}
-	if strings.Contains(line, "downloading master from") {
-		return prefix + clr(ansiCyan, "DL    ") + strings.TrimPrefix(line, "processing: ")
+	if strings.Contains(line, "download progress") || strings.Contains(line, "downloading master from") {
+		return prefix + clr(ansiDim, "DL    ") + " " + cleanProcessing(line)
 	}
 	if strings.Contains(line, "uploading to ") && strings.Contains(line, "playback hosts") {
-		return prefix + clr(ansiBlue, "UPLOAD") + " " + strings.TrimPrefix(line, "processing: ")
+		return prefix + clr(ansiBlue+ansiBold, "UPLOAD") + " " + cleanProcessing(line)
 	}
-	if strings.Contains(line, "upload: starting ") {
-		line = strings.ReplaceAll(line, "upload: starting ", "")
-		line = strings.ReplaceAll(line, " upload for", " ·")
-		return prefix + clr(ansiDim, "start ") + line
-	}
-	if strings.Contains(line, "successful for ") || strings.Contains(line, "uploaded — ") || strings.Contains(line, "uploaded - ") {
-		return prefix + clr(ansiGreen, line)
-	}
-	if strings.HasPrefix(line, "[thumb") || strings.Contains(line, "[thumb]") || strings.Contains(line, "Thumbnail uploaded") {
+	if strings.Contains(line, "[thumb] preview") {
 		return prefix + clr(ansiDim, line)
 	}
 
-	// Level tags.
+	// Level handling. Log lines are either "INFO ..." / "WARN ..." /
+	// "ERROR ..." or a bare component line; keep the tag aligned at the start.
+	upper := strings.ToUpper(line)
 	switch {
-	case strings.Contains(line, " ERROR "):
-		out := strings.Replace(line, "ERROR", clr(ansiBold+ansiRed, "ERROR"), 1)
-		return prefix + clr(ansiRed, out)
-	case strings.Contains(line, " WARN "):
-		out := strings.Replace(line, "WARN", clr(ansiYellow, "WARN "), 1)
-		return prefix + clr(ansiYellow, out)
-	case strings.Contains(line, " INFO "):
-		out := strings.Replace(line, "INFO", clr(ansiCyan, "INFO "), 1)
-		return prefix + out
-	case strings.Contains(strings.ToLower(line), "error") || strings.Contains(strings.ToLower(line), "failed"):
+	case strings.HasPrefix(upper, "ERROR ") || strings.HasPrefix(upper, "ERROR:"):
+		return prefix + clr(ansiBold+ansiRed, line)
+	case strings.HasPrefix(upper, "WARN ") || strings.HasPrefix(upper, "WARN:"):
+		return prefix + clr(ansiYellow, line)
+	case strings.HasPrefix(upper, "INFO "):
+		msg := cleanProcessing(strings.TrimPrefix(line, "INFO "))
+		if strings.Contains(strings.ToLower(msg), "failed") || strings.Contains(strings.ToLower(msg), "error") {
+			return prefix + clr(ansiRed, "ERROR ") + clr(ansiRed, msg)
+		}
+		return prefix + clr(ansiCyan, "INFO  ") + msg
+	}
+	low := strings.ToLower(line)
+	switch {
+	case strings.Contains(low, "failed") || strings.Contains(low, "error"):
 		return prefix + clr(ansiRed, line)
-	case strings.Contains(strings.ToLower(line), "warn"):
+	case strings.Contains(low, "warn"):
 		return prefix + clr(ansiYellow, line)
 	}
 	return prefix + line
 }
 
-func afterToken(line, token string) string {
-	if i := strings.Index(line, token); i >= 0 {
-		return strings.TrimSpace(line[i+len(token):])
-	}
+// cleanProcessing strips the repetitive "processing: " prefix so the styled
+// tag carries the context instead.
+func cleanProcessing(line string) string {
+	line = strings.TrimSpace(line)
+	line = strings.TrimPrefix(line, "INFO ")
+	line = strings.TrimPrefix(line, "processing: ")
 	return line
 }
 
@@ -211,17 +241,17 @@ func formatJobStats(line string) string {
 	}
 	dur := func(ms string) string { return formatMillis(parseInt64(ms)) }
 	parts := []string{
-		clr(ansiMag+ansiBold, "JOB"),
+		clr(ansiMag+ansiBold, "JOB  "),
 		clr(ansiBold, name),
-		clr(ansiDim, "size "+size),
-		clr(ansiDim, "total "+dur(kv["total_ms"])),
-		clr(ansiDim, "dl "+dur(kv["download_ms"])),
-		clr(ansiDim, "remux "+dur(kv["remux_ms"])),
-		clr(ansiDim, "thumb "+dur(kv["thumb_ms"])),
-		clr(ansiDim, "upload "+dur(kv["upload_ms"])),
-		clr(ansiGreen, "hosts "+kv["hosts_ok"]),
+		clr(ansiDim, "· size "+size),
+		clr(ansiDim, "· total "+dur(kv["total_ms"])),
+		clr(ansiDim, "· dl "+dur(kv["download_ms"])),
+		clr(ansiDim, "· remux "+dur(kv["remux_ms"])),
+		clr(ansiDim, "· thumb "+dur(kv["thumb_ms"])),
+		clr(ansiDim, "· upload "+dur(kv["upload_ms"])),
+		clr(ansiGreen, "· hosts "+kv["hosts_ok"]),
 	}
-	return strings.Join(parts, "  ·  ")
+	return strings.Join(parts, " ")
 }
 
 func parseInt64(s string) int64 {
