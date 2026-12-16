@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/teacat/chaturbate-dvr/internal"
 	"time"
@@ -213,7 +214,18 @@ func (c *uploadgClient) do(method, rawPath string, body io.Reader, headers map[s
 	return resp, b, nil
 }
 
+// uploadgDownloadMu serializes Uploadg master downloads. Uploadg's download
+// ticket flow is account-scoped server-side: with several workers downloading
+// different recordings at once the API handed back another job's file (size and
+// hash exactly matched a concurrently-downloading recording — observed live on
+// node-6, where every worker got the newest ticket's file). One download at a
+// time keeps each ticket bound to its own file.
+var uploadgDownloadMu sync.Mutex
+
 func downloadUploadg(ctx context.Context, shareURL, dest string) error {
+	uploadgDownloadMu.Lock()
+	defer uploadgDownloadMu.Unlock()
+
 	m := uploadgHashRe.FindStringSubmatch(shareURL)
 	if len(m) < 2 {
 		return fmt.Errorf("unrecognized uploadg share link: %s", shareURL)
