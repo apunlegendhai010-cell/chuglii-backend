@@ -1,8 +1,11 @@
 package processnode
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/teacat/chaturbate-dvr/database"
 )
@@ -60,3 +63,34 @@ func TestIsPermanentDownloadError(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestPruneCacheSkipsActiveFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{WorkDir: dir}
+	if err := os.MkdirAll(cfg.cacheDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	active := filepath.Join(cfg.cacheDir(), "active.mp4")
+	idle := filepath.Join(cfg.cacheDir(), "idle.mp4")
+	if err := os.WriteFile(active, []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idle, []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Make the active file the oldest: without the active guard it would be
+	// evicted first.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(active, old, old); err != nil {
+		t.Fatal(err)
+	}
+	acquireActiveCache(active)
+	defer releaseActiveCache(active)
+	pruneCacheWithLimit(cfg, 10)
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("active cache file was pruned: %v", err)
+	}
+	if _, err := os.Stat(idle); !os.IsNotExist(err) {
+		t.Fatalf("idle cache file should have been pruned, stat err=%v", err)
+	}
+}

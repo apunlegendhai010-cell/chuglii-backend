@@ -338,6 +338,12 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	// ── 3. download the master copy (cached/resumable) ──────────────────
 	fileHash := job.FileHash
 	cachePath := cacheFilePath(cfg, job)
+	// Protect this cache file from pruneCache while it is being downloaded,
+	// remuxed, thumbnailed or uploaded. Without this, a finishing job's prune
+	// could delete an older-mtime cache file that another worker is still
+	// reading, making ffmpeg fail mid-remux/seek (exit 255) on an in-use master.
+	acquireActiveCache(cachePath)
+	defer releaseActiveCache(cachePath)
 	rawPath := cachePath
 	var downloadDur time.Duration
 	if st, serr := os.Stat(cachePath); serr == nil && st.Size() > 0 {
@@ -543,7 +549,56 @@ func validateMediaDuration(path string, expected float64) error {
 // pruneCache bounds retained completed cache files to CacheKeepGB (oldest
 // removed first). Partial .part files are kept for resume and only removed
 // when older than 14 days.
+// Active cache files: cache filename -> reference count. pruneCache skips
+// every path in this map so a finishing job can never evict a master another
+// worker is still reading.
+var (
+	activeCacheMu   sync.Mutex
+	activeCacheRefs = map[string]int{}
+)
+
+func acquireActiveCache(path string) {
+	if path == "" {
+		return
+	}
+	activeCacheMu.Lock()
+	activeCacheRefs[path]++
+	activeCacheMu.Unlock()
+}
+
+func releaseActiveCache(path string) {
+	if path == "" {
+		return
+	}
+	activeCacheMu.Lock()
+	if n := activeCacheRefs[path]; n <= 1 {
+		delete(activeCacheRefs, path)
+	} else {
+		activeCacheRefs[path] = n - 1
+	}
+	activeCacheMu.Unlock()
+}
+
+func isActiveCachePath(path string) bool {
+	activeCacheMu.Lock()
+	defer activeCacheMu.Unlock()
+	return activeCacheRefs[path] > 0
+}
+
 func pruneCache(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	limit := int64(cfg.CacheKeepGB) << 30
+	if limit <= 0 {
+		limit = 15 << 30
+	}
+	pruneCacheWithLimit(cfg, limit)
+}
+
+// pruneCacheWithLimit is pruneCache with an explicit byte budget so tests can
+// exercise eviction without multi-GB files.
+func pruneCacheWithLimit(cfg *Config, limit int64) {
 	if cfg == nil {
 		return
 	}
@@ -556,7 +611,7 @@ func pruneCache(cfg *Config) {
 		size int64
 		mod  time.Time
 	}
-	var completed []cf
+	var removable []cf
 	var total int64
 	for _, e := range entries {
 		if e.IsDir() {
@@ -568,23 +623,25 @@ func pruneCache(cfg *Config) {
 		}
 		full := filepath.Join(cfg.cacheDir(), e.Name())
 		if strings.HasSuffix(e.Name(), ".part") {
-			if time.Since(info.ModTime()) > 14*24*time.Hour {
+			if !isActiveCachePath(strings.TrimSuffix(full, ".part")) && time.Since(info.ModTime()) > 14*24*time.Hour {
 				os.Remove(full)
 			}
 			continue
 		}
-		completed = append(completed, cf{path: full, size: info.Size(), mod: info.ModTime()})
 		total += info.Size()
+		if isActiveCachePath(full) {
+			continue
+		}
+		removable = append(removable, cf{path: full, size: info.Size(), mod: info.ModTime()})
 	}
-	limit := int64(cfg.CacheKeepGB) << 30
 	if limit <= 0 {
 		limit = 15 << 30
 	}
 	if total <= limit {
 		return
 	}
-	sort.Slice(completed, func(i, j int) bool { return completed[i].mod.Before(completed[j].mod) })
-	for _, f := range completed {
+	sort.Slice(removable, func(i, j int) bool { return removable[i].mod.Before(removable[j].mod) })
+	for _, f := range removable {
 		if total <= limit {
 			break
 		}
