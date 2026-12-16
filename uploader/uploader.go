@@ -780,6 +780,16 @@ func (m *MultiHostUploader) handleUploadFailure(host, filePath string, err error
 		return
 	}
 	m.log.Error("upload: %s failed for %s: %v", host, filePath, err)
+	if isGuestUploadBlockedError(err) {
+		wasBackedOff := isFleetHostBackedOff(host)
+		m.log.Error("upload: %s is blocking guest uploads from this node's IP (datacenter/relay egress) — disabling it fleet-wide for %v", host, accountDisabledCooldown)
+		disableHostFor(host, accountDisabledCooldown, "guest upload IP block: "+firstLine(err.Error()))
+		m.DisableHost(host)
+		if !wasBackedOff {
+			notifyAccountDisabled(host, "guest uploads blocked for this network: "+firstLine(err.Error()))
+		}
+		return
+	}
 	if isAccountDisabledError(err) {
 		m.log.Error("upload: %s account can't accept uploads (storage full / banned / suspended) — disabling fleet-wide for %v and alerting the operator", host, accountDisabledCooldown)
 		disableHostAccountLevel(host, err.Error())

@@ -58,11 +58,10 @@ func isAccountDisabledError(err error) bool {
 		"account is disabled",
 		// Host-side upload gates that only the host lifting them can fix.
 		// FileDitch's closed-uploads page ("Uploads closed until further
-		// notice") and Streamain's guest block (live 2026-12-15: every chunk
-		// answered 403 {"message":"Guest uploads are blocked …"}) both mean
-		// every node would keep burning full attempt budgets per file.
+		// notice") means every node would keep burning full attempt budgets
+		// per file. Streamain's guest-IP block is handled separately by
+		// isGuestUploadBlockedError (same fleet-wide backoff, accurate log).
 		"uploads closed",
-		"guest uploads are blocked",
 		"api_access_required",
 		"verify your website first",
 		"api access for this account needs approval",
@@ -72,6 +71,21 @@ func isAccountDisabledError(err error) bool {
 		}
 	}
 	return false
+}
+
+// isGuestUploadBlockedError reports whether the host rejected the request
+// because it originates from a blocked guest IP/network — Streamain's
+// "Guest uploads are blocked for this address" (403). No key rotation fixes
+// this, but it is not an account ban either: it gets the same fleet-wide 6h
+// backoff with an accurate operator message.
+func isGuestUploadBlockedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "guest uploads are blocked") ||
+		strings.Contains(msg, "guest uploads blocked") ||
+		strings.Contains(msg, "blocked for this address")
 }
 
 // accountDisabledNotifyFn, when set, receives every account-level disable so

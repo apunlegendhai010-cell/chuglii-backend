@@ -28,7 +28,10 @@ func TestAccountDisabledClassifier(t *testing.T) {
 		// uploads and Streamain's guest block hit every node per file until
 		// classified here — the fleet-wide 6h backoff is the correct reaction.
 		{"fileditch closed uploads", errors.New("fileditch: uploads closed (HTTP 403): forbidden"), true},
-		{"streamain guest block", errors.New(`upload chunks: post chunk 0 failed with status 403: {"type":"error","message":"Guest uploads are blocked until further notice"}`), true},
+		// Streamain guest block is an IP/network block, handled by
+		// isGuestUploadBlockedError with its own (accurate) message, not an
+		// account ban.
+		{"streamain guest block is not account-level", errors.New(`upload chunks: post chunk 0 failed with status 403: {"type":"error","message":"Guest uploads are blocked until further notice"}`), false},
 		// file-level / transient rejections must NOT disable the account
 		{"too short", errors.New("0:0:0:video is too short"), false},
 		{"413 payload", errors.New("upload failed with status 413: 413 Payload Too Large"), false},
@@ -191,5 +194,15 @@ func TestAccountDisabledNotifierDedupThrottle(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("expected exactly 1 alert after 5 detections (dedup), got %d", n)
+	}
+}
+
+func TestGuestUploadBlockedIsSeparateFromAccountBan(t *testing.T) {
+	err := errors.New(`upload chunks: post chunk 0 failed with status 403: {"type":"error","message":"Guest uploads are blocked for this address."}`)
+	if !isGuestUploadBlockedError(err) {
+		t.Fatal("guest upload block should match isGuestUploadBlockedError")
+	}
+	if isAccountDisabledError(err) {
+		t.Fatal("guest upload block must not be classified as an account ban/storage-full")
 	}
 }
