@@ -40,16 +40,16 @@ func TestCacheFilePathStablePerHash(t *testing.T) {
 	}
 }
 
-func TestHxParseInputs(t *testing.T) {
+func TestSibSoftParseInputs(t *testing.T) {
 	html := []byte(`<form method="POST" action=""><input type="hidden" name="op" value="download2"><input type="hidden" name="id" value="abc12345"><input type="hidden" name="rand" value="rndval"><input value="x" name="referer"></form>`)
-	v := hxParseInputs(html)
+	v := sibsoftParseInputs(html)
 	if v["op"] != "download2" || v["id"] != "abc12345" || v["rand"] != "rndval" || v["referer"] != "x" {
 		t.Fatalf("unexpected parsed inputs: %#v", v)
 	}
 }
 
 func TestIsPermanentDownloadError(t *testing.T) {
-	if !isPermanentDownloadError(errString("hxfile requires reCAPTCHA for free downloads")) {
+	if !isPermanentDownloadError(errString("provider requires reCAPTCHA for free downloads")) {
 		t.Fatal("reCAPTCHA error should be permanent")
 	}
 	if isPermanentDownloadError(errString("context canceled")) {

@@ -1908,7 +1908,9 @@ func DeleteJournalByHash(fileHash string) error {
 //
 // Returns the number of links restored.
 // isMasterArchiveHost mirrors uploader.MasterHosts (duplicated as a literal
-// because the uploader package imports server). Master links stay journal-only.
+// because the uploader package imports server). Master links stay journal-only;
+// retired historical hosts (Origrid, Hxfile, FreeDL) remain listed so old
+// journal links can never leak into playback upload_links.
 func isMasterArchiveHost(host string) bool {
 	switch host {
 	case "Uploadg", "Origrid", "Hxfile", "FreeDL":

@@ -31,10 +31,9 @@ import (
 // existing journaled links remain master-only so old archive pages never leak
 // into recordings.links / the site player):
 //   - Origrid (2026-12-16): free plan caps storage at 50 GB — fleet filled it.
-//   - Hxfile (2026-12-16): uploads fine but its free downloads are reCAPTCHA-
-//     gated (verified live) and its API direct_link endpoint requires premium
-//     ("You dont have premium view point") — upload-only redundancy with no
-//     machine download.
+//   - Hxfile (2026-12-16): REMOVED from the codebase (captcha-gated free
+//     downloads, premium-only API direct links). Historical journal rows remain
+//     recognized as legacy master-only links for data safety.
 //   - FreeDL (2026-12-16, same day as integration): uploads fine but free
 //     downloads run a 60 s countdown + hCaptcha + an ad-gate, and its API
 //     blocks direct links entirely ("This function not allowed in API").
@@ -59,17 +58,10 @@ var masterHostSet = func() map[string]bool {
 // links must be journaled but never shown on the site.
 func IsMasterHost(host string) bool { return masterHostSet[host] }
 
-// hxfileMaxFileSize is Hxfile's real free per-file cap. The API rejects
-// anything above 2024 MB with "Max filesize limit exceeded! Filesize limit:
-// 2024 Mb" (observed live on the nodes 2026-12-16 — the old 5 GB constant
-// let oversized files fail instead of being skipped for this host).
-const hxfileMaxFileSize = 2024 * 1024 * 1024
-
 // masterFileSizeCaps maps master hosts to their free per-file caps. Files
 // larger than the cap are SKIPPED for that host (per-file skip, not a
 // failure — the other masters still receive the copy).
 var masterFileSizeCaps = map[string]int64{
-	"Hxfile": hxfileMaxFileSize,
 	"FreeDL": freedlMaxFileSize,
 }
 
@@ -79,7 +71,6 @@ var masterFileSizeCaps = map[string]int64{
 // succeeded by the time this runs) and never disables video hosts.
 type MastersUploader struct {
 	uploadg   *UploadgUploader
-	hxfile    *HxfileUploader
 	freedl    *FreedlUploader
 	available map[string]uploaderFunc
 	once      sync.Once
@@ -89,7 +80,6 @@ type MastersUploader struct {
 func NewMastersUploader() *MastersUploader {
 	return &MastersUploader{
 		uploadg: NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
-		hxfile:  NewHxfileUploader(),
 		freedl:  NewFreedlUploader(),
 	}
 }
@@ -100,9 +90,6 @@ func (m *MastersUploader) AvailableMasters() []string {
 		m.available = map[string]uploaderFunc{}
 		if m.uploadg.token != "" {
 			m.available["Uploadg"] = m.uploadg.UploadWithProgress
-		}
-		if m.hxfile.keys.count() > 0 {
-			m.available["Hxfile"] = m.hxfile.UploadWithProgress
 		}
 		if m.freedl.keys.count() > 0 {
 			m.available["FreeDL"] = m.freedl.UploadWithProgress
@@ -139,7 +126,7 @@ func (m *MastersUploader) UploadTo(filePath string, hosts []string) []UploadResu
 		wg.Add(1)
 		go func(i int, host string, fn uploaderFunc) {
 			defer wg.Done()
-			// Per-file free caps (Hxfile 2024 MB, FreeDL 10 GB): per-file
+			// Per-file free caps (FreeDL 10 GB): per-file
 			// skip, not a failure — the other masters still receive it.
 			if cap, ok := masterFileSizeCaps[host]; ok {
 				if fi, err := os.Stat(filePath); err == nil && fi.Size() > cap {

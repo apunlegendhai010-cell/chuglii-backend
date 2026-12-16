@@ -21,7 +21,7 @@
 //   uploads   per-node GET /api/uploads queue table
 //             ({active, pending, history, processing} counts per node).
 //   masters   archive-tier audit: every upload_journal success for the
-//             master hosts (Uploadg/Origrid/Hxfile) — link presence, HEAD
+//             master hosts (Uploadg/Origrid) — link presence, HEAD
 //             liveness, age vs each host's retention window, and a
 //             re-master todo list for recordings whose masters died.
 //
@@ -509,7 +509,6 @@ const MASTER_HOSTS = {
   // host: retention window in days after last activity (0 = claimed never)
   Uploadg: 0,   // verified expires_at=null 2026-12-15
   Origrid: 90,  // verified expiresAt=+90d 2026-12-15 (never on Contributor tier)
-  Hxfile: 180,  // their FAQ: deleted after 180 days of inactivity
 };
 
 async function runMastersSection(out) {
@@ -587,7 +586,7 @@ async function runKeeperSection(out) {
     out('  skipped: Supabase credentials not available');
     return;
   }
-  const WINDOWS = { GoFile: 10, VikingFile: 15, Uqload: 60, BuzzHeavier: 60, Origrid: 90, Hxfile: 180 };
+  const WINDOWS = { GoFile: 10, VikingFile: 15, Uqload: 60, BuzzHeavier: 60, Origrid: 90 };
   const day1 = new Date(Date.now() - 864e3).toISOString();
   const week = new Date(Date.now() - 7 * 864e3).toISOString();
 
@@ -605,8 +604,8 @@ async function runKeeperSection(out) {
   for (const [st, n] of Object.entries(tally)) if (n) out(`    ${st}: ${n}`);
 
   // coverage: how many windowed-host links have NEVER been touched
-  const never = await countOf('select=id&host=in.("GoFile","VikingFile","Uqload","BuzzHeavier","Origrid","Hxfile")&last_touched_at=is.null&limit=1');
-  const total = await countOf('select=id&host=in.("GoFile","VikingFile","Uqload","BuzzHeavier","Origrid","Hxfile")&limit=1');
+  const never = await countOf('select=id&host=in.("GoFile","VikingFile","Uqload","BuzzHeavier","Origrid")&last_touched_at=is.null&limit=1');
+  const total = await countOf('select=id&host=in.("GoFile","VikingFile","Uqload","BuzzHeavier","Origrid")&limit=1');
   out(`  windowed-host links: ${total}, never touched: ${never} (${total ? Math.round((never / total) * 100) : 0}%)`);
 
   // recently-touched links that are already dead = touching does NOT reset

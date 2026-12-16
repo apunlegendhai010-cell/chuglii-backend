@@ -687,7 +687,7 @@ export default {
           .catch((e) => console.error("[link-keeper] tick failed:", e.message))
       );
     }
-    // Phase 3 archive-tier keep-alive: master links (Origrid / Hxfile) live
+    // Phase 3 archive-tier keep-alive: master links (Origrid) live
     // only in upload_journal, so link-keeper cannot see them. Nudge
     // master-keeper on the 5-minute offset (separate invocation = its own
     // 50-subrequest budget).

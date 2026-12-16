@@ -16,8 +16,7 @@ import (
 // FreeDL (freedl.ink) is a fleet MASTER-ARCHIVE host (added 2026-12-16):
 // unlimited storage, files kept 180 days even with zero downloads (their
 // own ToS: "Unlimited Storage for 180 days on each files (0 downloads)") —
-// the same inactivity clock as Hxfile, so the master-keeper worker covers
-// it with no extra wiring. 10 GB per-file free cap, 40 Gbps ingest, legal
+// so the master-keeper worker covers it with no extra wiring. 10 GB per-file free cap, 40 Gbps ingest, legal
 // adult content explicitly allowed, FTP/remote/API upload.
 //
 // Chosen over the other candidates researched 2026-12-16: BigWarp (shutdown
@@ -39,12 +38,12 @@ import (
 // DOWNLOAD CAVEAT: free downloads run a 60 s countdown + hCaptcha (verified
 // live, guest AND account-cookie flows) — NOT machine-downloadable on the
 // free tier. The processor's downloadSibSoft flow detects the captcha and
-// errors fast, so FreeDL is an upload-only redundancy master (same status
-// as Hxfile) until a premium plan ($8.95/30d, "no waiting time") or a
-// captcha-solving path is bought. Download order stays Origrid → Uploadg.
+// errors fast, so FreeDL is an upload-only redundancy master (retired from
+// the active tier 2026-12-16) until a premium plan or captcha-free path is
+// available. Download order stays Origrid → Uploadg.
 //
 // Auth: SibSoft API key from freedl.ink account settings (env
-// FREEDL_API_KEY, single value or a rotation list like HXFILE_API_KEY).
+// FREEDL_API_KEY, single value or a comma-separated rotation list).
 var freedlAPIBase = "https://freedl.ink/api"
 
 // freedlMaxFileSize is FreeDL's free per-file cap (10 GB, their ToS).
@@ -84,7 +83,7 @@ func (u *FreedlUploader) Upload(filePath string) (string, error) {
 }
 
 // UploadWithProgress uploads a file to FreeDL and reports progress.
-// Same SibSoft lifecycle as Hxfile: /api/upload/server → multipart POST to
+// SibSoft lifecycle: /api/upload/server → multipart POST to
 // the CDN node with key + sess_id + file → file_code.
 func (u *FreedlUploader) UploadWithProgress(filePath string, progress ProgressFunc) (string, error) {
 	if u.keys.count() == 0 {

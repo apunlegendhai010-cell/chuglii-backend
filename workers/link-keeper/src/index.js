@@ -7,7 +7,7 @@
  *
  * Host policy (windows are "days of inactivity before deletion"):
  *   GoFile 10, VikingFile 15, Uqload 60, BuzzHeavier 60  -> touch at window/3
- *   Origrid 90, Hxfile 180 (archive tier)                -> touch at window/3
+ *   Origrid 90 (archive tier)                           -> touch at window/3
  *   Vidara, PeeStream, Uploadg, Streamain (never expire) -> monthly health only
  *   AnonMP4, Fileditch (dead hosts)                      -> skip (deadlist)
  *
@@ -28,7 +28,6 @@ const HOST_POLICY = {
   Uqload: { window: 60 },
   BuzzHeavier: { window: 60 },
   Origrid: { window: 90 },
-  Hxfile: { window: 180 },
 };
 const NEVER_EXPIRE = ["Vidara", "PeeStream", "Uploadg", "Streamain", "AsiaStream"];
 const DEAD_HOSTS = ["AnonMP4", "FileDitch"];

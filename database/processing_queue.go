@@ -13,7 +13,7 @@ import (
 // processing node (node-6).
 //
 // Recording nodes stop after archiving a finished recording to the master
-// hosts (Uploadg / Origrid / Hxfile) and enqueue a row here. The processing
+// hosts (Uploadg) and enqueue a row here. The processing
 // node claims rows, downloads the master copy, ffmpeg-processes it, uploads
 // it to every playback host and saves the recording links/metadata.
 //
@@ -270,8 +270,10 @@ func (c *Client) patchSilently(path string, body interface{}) {
 	resp.Body.Close()
 }
 
-// GetMasterJournalLinks returns the successful master-archive (Uploadg /
-// Origrid / Hxfile) links for a recording filename, newest first per host.
+// GetMasterJournalLinks returns the successful master-archive links for a
+// recording filename, newest first per host. Legacy host names (Origrid /
+// Hxfile / FreeDL) are included so older rows keep their master-only status;
+// only the active download hosts in processnode/download.go are fetched.
 func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, error) {
 	type entry struct {
 		Host      string `json:"host"`
@@ -290,6 +292,7 @@ func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, erro
 			continue
 		}
 		switch r.Host {
+		// Hxfile/FreeDL/Origrid: retired 2026-12-16; kept for historical rows.
 		case "Uploadg", "Origrid", "Hxfile", "FreeDL":
 			if _, exists := out[r.Host]; !exists {
 				out[r.Host] = r.Link

@@ -1,7 +1,7 @@
 // Package processnode implements the dedicated processing node (node-6).
 //
-// Recording nodes archive finished recordings to the master hosts (Uploadg,
-// Origrid, Hxfile) and enqueue them on processing_queue. This node never
+// Recording nodes archive finished recordings to the master hosts (Uploadg)
+// and enqueue them on processing_queue. This node never
 // records and is never assigned a channel: it claims queued jobs, downloads
 // the master copy back from an archive host, processes the video with
 // FFmpeg (faststart remux + thumbnail/sprite/preview generation) and uploads
@@ -65,8 +65,6 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 			err = downloadUploadg(ctx, link, filename, part, logf)
 		case "FreeDL":
 			err = downloadFreeDL(ctx, link, part, logf)
-		case "Hxfile":
-			err = downloadHxfileSmart(ctx, link, part, logf)
 		}
 		if err == nil {
 			err = verifyDownloadedFile(part, expectedHash)
@@ -704,128 +702,27 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 	return f.Close()
 }
 
-// ── Hxfile API direct link ──────────────────────────────────────────────────
+// ── SibSoft master downloads (FreeDL) ──────────────────────────────────────
 //
-// hxfileAPIBase is a var so tests can point it at a fake server. Hxfile's
-// SibSoft API exposes /api/file/direct_link which returns direct MP4 URLs for
-// the account's files — but only while the account holds premium (or premium
-// view points). Verified live 2026-12-16: 403 "You dont have premium view
-// point" on the free tier; the endpoint itself is fully functional. When the
-// operator renews Hxfile premium this path restores machine downloads with no
-// captcha; otherwise we fall back to the captcha-gated web flow.
-var hxAPIBase = "https://hxfile.co/api"
-
-// hxFileCodeFromLink extracts the file code from a Hxfile share link
-// (https://hxfile.co/<code>.html).
-func hxFileCodeFromLink(link string) string {
-	link = strings.TrimSpace(strings.TrimRight(link, "/"))
-	if i := strings.IndexAny(link, "?#"); i >= 0 {
-		link = link[:i]
-	}
-	link = strings.TrimSuffix(link, ".html")
-	if i := strings.LastIndex(link, "/"); i >= 0 {
-		link = link[i+1:]
-	}
-	if link == "" || !hxCodeRe.MatchString(link) {
-		return ""
-	}
-	return link
-}
-
-var hxCodeRe = regexp.MustCompile(`^[A-Za-z0-9_-]{6,}$`)
-
-// downloadHxfileSmart tries the API direct-link path first (needs premium on
-// the account), and falls back to the captcha-gated free web flow.
-func downloadHxfileSmart(ctx context.Context, pageURL, dest string, logf func(string, ...any)) error {
-	if code := hxFileCodeFromLink(pageURL); code != "" && os.Getenv("HXFILE_API_KEY") != "" {
-		err := downloadHxfileAPI(ctx, code, dest, logf)
-		if err == nil {
-			return nil
-		}
-		logf("processing: Hxfile API direct link unavailable (%v) — falling back to the web flow", err)
-	}
-	return downloadHxfile(ctx, pageURL, dest, logf)
-}
-
-// downloadHxfileAPI pulls the file via Hxfile's /api/file/direct_link.
-func downloadHxfileAPI(ctx context.Context, code, dest string, logf func(string, ...any)) error {
-	key := strings.TrimSpace(os.Getenv("HXFILE_API_KEY"))
-	if key == "" {
-		return fmt.Errorf("HXFILE_API_KEY not configured")
-	}
-	client := &http.Client{
-		Timeout: 60 * time.Second,
-		Transport: &http.Transport{
-			DialContext: uploader.DohDialContext,
-		},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		hxAPIBase+"/file/direct_link?key="+url.QueryEscape(key)+"&file_code="+url.QueryEscape(code), nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", browserUA)
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("direct_link request: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("direct_link HTTP %d: %s", resp.StatusCode, snippet(body))
-	}
-	var dl struct {
-		Status int `json:"status"`
-		Result []struct {
-			Name string `json:"name"`
-			Size int64  `json:"size"`
-			URL  string `json:"url"`
-		} `json:"result"`
-		Msg string `json:"msg"`
-	}
-	if err := json.Unmarshal(body, &dl); err != nil {
-		return fmt.Errorf("decode direct_link response: %w", err)
-	}
-	if dl.Status != 200 || len(dl.Result) == 0 || dl.Result[0].URL == "" {
-		return fmt.Errorf("direct_link refused: %s", snippet(body))
-	}
-	// Prefer the highest-quality ("o"riginal / "h") rendition; fall back to n.
-	versions := dl.Result
-	best := versions[0]
-	for _, v := range versions {
-		if v.Name == "o" || (v.Name == "h" && best.Name != "o") {
-			if v.Name == "o" {
-				best = v
-				break
-			}
-			best = v
-		}
-	}
-	logf("processing: Hxfile API direct link (%s, %d bytes)", best.Name, best.Size)
-	return streamToFile(ctx, best.URL, dest, map[string]string{"User-Agent": browserUA})
-}
-
-// ── SibSoft master downloads (FreeDL, Hxfile) ───────────────────────────────
-//
-// FreeDL (freedl.ink) and Hxfile (hxfile.co) are SibSoft XFileSharing
-// sites. Free downloads work through a form: GET the share page → POST
+// FreeDL (freedl.ink) is a SibSoft XFileSharing site. Free downloads work
+// through a form: GET the share page → POST
 // op=download2 + id + rand → either a direct media response or a second
 // page that requires a wait + reCAPTCHA. When the site asks for reCAPTCHA
 // the downloader returns a clear permanent error so the caller skips to the
 // next master host instead of hanging.
 
 var (
-	hxInputRe  = regexp.MustCompile(`(?is)<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["']`)
-	hxInputRe2 = regexp.MustCompile(`(?is)<input[^>]*value=["']([^"']*)["'][^>]*name=["']([^"']+)["']`)
-	hxDirectRe = regexp.MustCompile(`(?i)href=["'](https?://[^"']+\.(?:mp4|mkv|webm|mov|avi)(?:\?[^"']*)?|https?://[^"']*dl[^"']*cgi[^"']*)["']`)
+	sibsoftInputRe  = regexp.MustCompile(`(?is)<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["']`)
+	sibsoftInputRe2 = regexp.MustCompile(`(?is)<input[^>]*value=["']([^"']*)["'][^>]*name=["']([^"']+)["']`)
+	sibsoftDirectRe = regexp.MustCompile(`(?i)href=["'](https?://[^"']+\.(?:mp4|mkv|webm|mov|avi)(?:\?[^"']*)?|https?://[^"']*dl[^"']*cgi[^"']*)["']`)
 )
 
-func hxParseInputs(html []byte) map[string]string {
+func sibsoftParseInputs(html []byte) map[string]string {
 	vals := map[string]string{}
-	for _, m := range hxInputRe.FindAllSubmatch(html, -1) {
+	for _, m := range sibsoftInputRe.FindAllSubmatch(html, -1) {
 		vals[string(m[1])] = string(m[2])
 	}
-	for _, m := range hxInputRe2.FindAllSubmatch(html, -1) {
+	for _, m := range sibsoftInputRe2.FindAllSubmatch(html, -1) {
 		if _, ok := vals[string(m[2])]; !ok {
 			vals[string(m[2])] = string(m[1])
 		}
@@ -834,23 +731,15 @@ func hxParseInputs(html []byte) map[string]string {
 }
 
 // downloadFreeDL pulls a master copy from freedl.ink via the shared SibSoft
-// flow. FreeDL is preferred over Hxfile (10 GB per-file cap vs 2024 MB, and
-// 180-day retention with no reCAPTCHA observed on its download pages).
+// flow (10 GB per-file cap; retired from the active master tier 2026-12-16).
 func downloadFreeDL(ctx context.Context, pageURL, dest string, logf func(string, ...any)) error {
 	return downloadSibSoft(ctx, "https://freedl.ink/", pageURL, dest, "FreeDL", logf)
 }
 
-func downloadHxfile(ctx context.Context, pageURL, dest string, logf func(string, ...any)) error {
-	return downloadSibSoft(ctx, "https://hxfile.co/", pageURL, dest, "Hxfile", logf)
-}
-
 // downloadSibSoft is the shared SibSoft XFileSharing free-download flow used
-// by the FreeDL and Hxfile master hosts. siteBase is only used for the
-// initial Referer; pageURL is the file page (host/<code>.html).
-//
-// Both clients dial through DoH: these hosts are DNS-blackholed to 127.0.0.1
-// on some networks (observed live for hxfile.co 2026-12-16), which the
-// uploaders already work around with the same dialer.
+// by the FreeDL master host. siteBase is only used for the initial Referer;
+// pageURL is the file page (host/<code>.html). The client dials through DoH
+// for networks whose local DNS blackholes this host family.
 func downloadSibSoft(ctx context.Context, siteBase, pageURL, dest, label string, logf func(string, ...any)) error {
 	pageURL = strings.TrimSpace(pageURL)
 	if !strings.HasPrefix(pageURL, "http") {
@@ -894,7 +783,7 @@ func downloadSibSoft(ctx context.Context, siteBase, pageURL, dest, label string,
 	// Hosts redirect their file pages to mirror domains (freedl.ink →
 	// frdl.hk). The download form lives on the FINAL url, so POST there.
 	pageURL = resp.Request.URL.String()
-	vals := hxParseInputs(html)
+	vals := sibsoftParseInputs(html)
 	if vals["id"] == "" {
 		return fmt.Errorf("%s page has no download form", strings.ToLower(label))
 	}
@@ -955,7 +844,7 @@ func downloadSibSoft(ctx context.Context, siteBase, pageURL, dest, label string,
 		strings.Contains(lower, "recaptcha") || strings.Contains(lower, "hcaptcha") {
 		return fmt.Errorf("%s requires reCAPTCHA for free downloads — not machine-downloadable (use the Uploadg master)", label)
 	}
-	if m := hxDirectRe.FindSubmatch(body); len(m) >= 2 {
+	if m := sibsoftDirectRe.FindSubmatch(body); len(m) >= 2 {
 		direct := strings.ReplaceAll(string(m[1]), "&amp;", "&")
 		logf("processing: %s direct link found, downloading", label)
 		return resumableStream(ctx, &http.Client{Jar: jar, Timeout: 0}, direct, dest, map[string]string{

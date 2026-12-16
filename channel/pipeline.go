@@ -761,7 +761,7 @@ func (p *Pipeline) stageUploadVideos(ch *Channel) error {
 	}
 
 	// Archive-tier (master) upload: one durable copy per archive host
-	// (Uploadg/Origrid/Hxfile) alongside the playback fan-out. Runs in the
+	// (Uploadg) alongside the playback fan-out. Runs in the
 	// background — the playback links are already persisted and a slow
 	// archive host must never delay the pipeline stage. Results are
 	// JOURNAL-ONLY: master links must never enter p.Links/embed_url, or the

@@ -12,8 +12,8 @@ import (
 	"github.com/teacat/chaturbate-dvr/uploader"
 )
 
-// TestLiveMasterRoundtrip uploads a real test file to every ACTIVE master
-// host (Uploadg, Hxfile, FreeDL) with the fleet's actual uploaders, then
+// TestLiveMasterRoundtrip uploads a real test file to the active master
+// hosts (Uploadg) with the fleet's actual uploaders, then
 // pulls each copy back through DownloadMaster (the processor's production
 // download path) and sha256-verifies the round-trip.
 //
@@ -21,12 +21,11 @@ import (
 //
 //	LIVE=1
 //	TEST_FILE=<path to a >=1 MB file (FreeDL rejects <1 MB)>
-//	and UPLOADG_TOKEN / HXFILE_API_KEY / FREEDL_API_KEY in the environment.
+//	and UPLOADG_TOKEN / FREEDL_API_KEY in the environment.
 //
 // Expected outcomes (2026-12-16 state): Uploadg round-trips fully. FreeDL
-// and Hxfile upload fine but their free downloads are captcha-gated, so
-// DownloadMaster returns the captcha error — the test records that as the
-// documented skip, not a surprise failure.
+// uploads fine but its free downloads are captcha-gated, so DownloadMaster
+// returns the captcha error — the test records that as the documented skip.
 func TestLiveMasterRoundtrip(t *testing.T) {
 	if os.Getenv("LIVE") == "" {
 		t.Skip("set LIVE=1")
@@ -55,9 +54,6 @@ func TestLiveMasterRoundtrip(t *testing.T) {
 	hosts := map[string]func(string) (string, error){
 		"Uploadg": func(p string) (string, error) {
 			return uploader.NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")).Upload(p)
-		},
-		"Hxfile": func(p string) (string, error) {
-			return uploader.NewHxfileUploader().Upload(p)
 		},
 		"FreeDL": func(p string) (string, error) {
 			return uploader.NewFreedlUploader().Upload(p)
@@ -97,7 +93,7 @@ func TestLiveMasterRoundtrip(t *testing.T) {
 }
 
 // isCaptchaGate reports whether the error is the documented
-// captcha-gated-free-download skip (Hxfile reCAPTCHA / FreeDL hCaptcha).
+// captcha-gated-free-download skip (FreeDL hCaptcha).
 func isCaptchaGate(err error) bool {
 	if err == nil {
 		return false

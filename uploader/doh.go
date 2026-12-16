@@ -13,7 +13,7 @@ import (
 )
 
 // DNS-over-HTTPS fallback for hosts whose name is blackholed by local/ISP
-// DNS (seen live 2026-12-16: hxfile.co resolved to 127.0.0.1 and the NAT64
+// DNS (observed live 2026-12-16: a host resolved to 127.0.0.1 and the NAT64
 // loopback 64:ff9b::7f00:1 via UDP DNS, while the real Cloudflare A records
 // were served correctly by DoH and the site itself was reachable). When the
 // OS resolver yields only unusable addresses we resolve over HTTPS and dial

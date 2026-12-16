@@ -4,14 +4,13 @@
  *
  * Why a separate worker: link-keeper only sees upload_links (playback links)
  * and already runs at its 50-subrequest free-plan budget. Master links are
- * journal-only by design (Uploadg / Origrid / Hxfile never appear in
+ * journal-only by design (Uploadg / Origrid never appear in
  * recordings.links or upload_links), so their clocks must be reset here.
  *
  * Host policy (archive tier):
  *   Origrid 90 days inactivity -> touch every 10 days  (window/3 = 30d, this
  *                                                       touches much sooner)
- *   Hxfile  180 days           -> same schedule
- *   FreeDL  180 days (0 downloads) -> same schedule (added 2026-12-16)
+ *   FreeDL  180 days (0 downloads, retired) -> same schedule
  *   Uploadg never expires      -> not touched
  *
  * State: upload_journal.updated_at is used as the "last touched" stamp (the
@@ -24,7 +23,6 @@
 
 const MASTER_HOST_POLICY = {
   Origrid: { windowDays: 90 },
-  Hxfile: { windowDays: 180 },
   FreeDL: { windowDays: 180 },
 };
 const MAX_TOUCHES = 30;
@@ -110,7 +108,7 @@ async function runTick(env, force = false) {
     if (!force) {
       const recent = new Date(now - 9.5 * 60000).toISOString();
       const rr = await sbFetch(
-        `/upload_journal?select=id&host=in.${encodeURIComponent('("Origrid","Hxfile")')}` +
+        `/upload_journal?select=id&host=in.${encodeURIComponent('("Origrid")')}` +
           `&updated_at=gte.${encodeURIComponent(recent)}&limit=1`,
         {},
         env

@@ -16,8 +16,8 @@ import (
 // Recording nodes no longer generate thumbnails or fan the recording out to
 // the playback hosts. They:
 //
-//   1. upload the finished recording ONLY to the master-archive hosts
-//      (Uploadg / Origrid / Hxfile) — stageUploadMasters
+//   1. upload the finished recording ONLY to the master-archive host
+//      (Uploadg) — stageUploadMasters
 //   2. persist the recording metadata and enqueue it on the processing queue —
 //      stageQueueForProcessing
 //   3. remove the local copy — stageRecordCleanup (the archive hosts now hold

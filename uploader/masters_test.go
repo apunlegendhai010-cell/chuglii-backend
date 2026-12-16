@@ -155,57 +155,6 @@ func TestOrigridUploadEndToEnd(t *testing.T) {
 	}
 }
 
-// TestHxfileUploadEndToEnd pins the SibSoft flow: /api/upload/server returns
-// node + sess_id, the multipart POST carries key+sess_id, and the link is
-// hxfile.co/<code>.html.
-func TestHxfileUploadEndToEnd(t *testing.T) {
-	oldBase, oldEnv := hxfileAPIBase, os.Getenv("HXFILE_API_KEY")
-	t.Cleanup(func() { hxfileAPIBase = oldBase; os.Setenv("HXFILE_API_KEY", oldEnv) })
-	os.Setenv("HXFILE_API_KEY", "unit-test-key")
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/api/upload/server"):
-			if r.URL.Query().Get("key") != "unit-test-key" {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"msg":"Invalid key","status":403}`))
-				return
-			}
-			_, _ = w.Write([]byte(`{"msg":"OK","status":200,"result":"http://` + r.Host + `","sess_id":"sess123"}`))
-		case strings.HasSuffix(r.URL.Path, "/upload.cgi"):
-			if err := r.ParseMultipartForm(1 << 20); err == nil {
-				if got := r.FormValue("sess_id"); got != "sess123" {
-					t.Errorf("sess_id = %q, want sess123", got)
-				}
-				if got := r.FormValue("file_public"); got != "1" {
-					t.Errorf("file_public = %q, want 1", got)
-				}
-			}
-			_, _ = w.Write([]byte(`[{"file_code":"9jlqxclftzn6","file_status":"OK"}]`))
-		default:
-			http.Error(w, "unexpected path", http.StatusNotFound)
-		}
-	}))
-	defer upstream.Close()
-	hxfileAPIBase = upstream.URL + "/api"
-
-	dir := t.TempDir()
-	p := filepath.Join(dir, "master.mp4")
-	if err := os.WriteFile(p, []byte("fake video"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	u := NewHxfileUploader()
-	link, err := u.Upload(p)
-	if err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if link != "https://hxfile.co/9jlqxclftzn6.html" {
-		t.Fatalf("link = %q, want hxfile.co/<code>.html", link)
-	}
-}
-
 // TestFreeDLUploadEndToEnd pins the SibSoft flow for freedl.ink:
 // /api/upload/server returns node + sess_id, the multipart POST carries
 // key+sess_id, and the link is freedl.ink/<code>.html.
@@ -273,15 +222,11 @@ func TestFreeDLNoKeyFailsFast(t *testing.T) {
 }
 
 // TestMasterFileSizeCaps pins the per-host free per-file caps the UploadTo
-// gate uses: Hxfile 2024 MB (observed live) and FreeDL 10 GB (their ToS).
-// Adding a master host without a cap entry is fine (uncapped), but a cap
-// entry for a non-master host is a bug.
+// gate uses (FreeDL 10 GB, their ToS). Adding a master host without a cap
+// entry is fine (uncapped), but a cap entry for a non-master host is a bug.
 func TestMasterFileSizeCaps(t *testing.T) {
 	if freedlMaxFileSize != 10*1024*1024*1024 {
 		t.Fatalf("freedlMaxFileSize = %d, want 10 GiB", freedlMaxFileSize)
-	}
-	if hxfileMaxFileSize != 2024*1024*1024 {
-		t.Fatalf("hxfileMaxFileSize = %d, want 2024 MiB", hxfileMaxFileSize)
 	}
 	for host := range masterFileSizeCaps {
 		if !IsMasterHost(host) {
@@ -290,29 +235,8 @@ func TestMasterFileSizeCaps(t *testing.T) {
 	}
 }
 
-// TestHxfileNoKeyFailsFast: no env key → immediate, non-retried error.
-func TestHxfileNoKeyFailsFast(t *testing.T) {
-	oldEnv := os.Getenv("HXFILE_API_KEY")
-	t.Cleanup(func() { os.Setenv("HXFILE_API_KEY", oldEnv) })
-	os.Unsetenv("HXFILE_API_KEY")
-
-	u := NewHxfileUploader()
-	_, err := u.Upload(filepath.Join(t.TempDir(), "x.mp4"))
-	if err == nil || !strings.Contains(err.Error(), "not configured") {
-		t.Fatalf("expected not-configured error, got %v", err)
-	}
-}
-
-// TestMastersUploadSkipsOversizedForHxfile pins the per-file skip: a file
-// larger than Hxfile's real cap (2024 MB, enforced by their API — observed
-// live 2026-12-16) must be skipped on Hxfile only, while other master hosts
-// still receive it.
-func TestMastersUploadSkipsOversizedForHxfile(t *testing.T) {
-	// Unit-level: the size gate lives in MastersUploader.Upload; exercised
-	// here through the shared constant so the cap and the gate can't drift.
-	if hxfileMaxFileSize != 2024*1024*1024 {
-		t.Fatalf("hxfileMaxFileSize = %d, want 2024 MiB", hxfileMaxFileSize)
-	}
+// TestMastersUploadHostMath pins the archive-host classification invariants.
+func TestMastersUploadHostMath(t *testing.T) {
 	for _, h := range MasterHosts {
 		if !IsMasterHost(h) {
 			t.Fatalf("IsMasterHost(%q) = false", h)
@@ -349,10 +273,8 @@ func TestOrigridRetiredFromActiveMasters(t *testing.T) {
 }
 
 // TestHxfileFreeDLRetiredFromActiveMasters pins the 2026-12-16 decision:
-// both upload fine but their free downloads are captcha-gated (Hxfile
-// reCAPTCHA; FreeDL hCaptcha + ad-gate + API direct links disabled), so they
-// are upload-only redundancy with no machine download. Removed from the
-// active upload set; historical journal links stay master-only
+// both hosts were retired from the active upload set (Hxfile removed from the
+// codebase entirely); historical journal links stay master-only
 // (IsMasterHost true) so they can never leak into playback upload_links.
 func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
 	for _, retired := range []string{"Hxfile", "FreeDL"} {
@@ -374,9 +296,9 @@ func TestMastersUploadToRejectsEmptySuccessLink(t *testing.T) {
 	m := NewMastersUploader()
 	m.AvailableMasters() // initialise once
 	m.available = map[string]uploaderFunc{
-		"Hxfile": func(string, ProgressFunc) (string, error) { return "", nil },
+		"Uploadg": func(string, ProgressFunc) (string, error) { return "", nil },
 	}
-	res := m.UploadTo("dummy.mp4", []string{"Hxfile"})
+	res := m.UploadTo("dummy.mp4", []string{"Uploadg"})
 	if len(res) != 1 || res[0].Error == nil {
 		t.Fatalf("empty link success must become an error, got %+v", res)
 	}
