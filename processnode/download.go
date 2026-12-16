@@ -26,6 +26,7 @@ import (
 	"sync"
 
 	"github.com/teacat/chaturbate-dvr/internal"
+	"github.com/teacat/chaturbate-dvr/uploader"
 	"time"
 )
 
@@ -574,7 +575,13 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 	// node-6). Download with Range requests, require Content-Range/Content-
 	// Length completeness, and resume from the bytes already written until the
 	// whole file is on disk.
-	dlClient := &http.Client{Jar: jar, Timeout: 0}
+	dlClient := &http.Client{
+		Jar:     jar,
+		Timeout: 0,
+		Transport: &http.Transport{
+			DialContext: uploader.DohDialContext,
+		},
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
@@ -739,13 +746,23 @@ func downloadHxfile(ctx context.Context, pageURL, dest string, logf func(string,
 // downloadSibSoft is the shared SibSoft XFileSharing free-download flow used
 // by the FreeDL and Hxfile master hosts. siteBase is only used for the
 // initial Referer; pageURL is the file page (host/<code>.html).
+//
+// Both clients dial through DoH: these hosts are DNS-blackholed to 127.0.0.1
+// on some networks (observed live for hxfile.co 2026-12-16), which the
+// uploaders already work around with the same dialer.
 func downloadSibSoft(ctx context.Context, siteBase, pageURL, dest, label string, logf func(string, ...any)) error {
 	pageURL = strings.TrimSpace(pageURL)
 	if !strings.HasPrefix(pageURL, "http") {
 		return fmt.Errorf("%s: unrecognized link %s", strings.ToLower(label), pageURL)
 	}
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar, Timeout: 60 * time.Second}
+	client := &http.Client{
+		Jar:     jar,
+		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			DialContext: uploader.DohDialContext,
+		},
+	}
 	ua := map[string]string{
 		"User-Agent": browserUA,
 		"Accept":     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -798,7 +815,13 @@ func downloadSibSoft(ctx context.Context, siteBase, pageURL, dest, label string,
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Referer", pageURL)
-	dlClient := &http.Client{Jar: jar, Timeout: 0}
+	dlClient := &http.Client{
+		Jar:     jar,
+		Timeout: 0,
+		Transport: &http.Transport{
+			DialContext: uploader.DohDialContext,
+		},
+	}
 	dresp, err := dlClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("%s post: %w", strings.ToLower(label), err)

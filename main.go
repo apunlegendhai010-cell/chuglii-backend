@@ -1184,8 +1184,13 @@ func runProcessorNode(c *cli.Context) error {
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("PROCESSOR_MAX_HEIGHT")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			cfg.MaxHeight = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_TRANSCODE_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.TranscodeConcurrency = n
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("PROCESSOR_MAX_BITRATE_KBPS")); v != "" {

@@ -109,8 +109,9 @@ jobs:
           PROCESSOR_RECOVER_MINUTES: '60'
           PROCESSOR_BACKLOG_ALERT: '25'
           PROCESSOR_COMPRESS: 'auto'
-          PROCESSOR_MAX_HEIGHT: '1080'
+          PROCESSOR_MAX_HEIGHT: '0'
           PROCESSOR_LOUDNORM: 'false'
+          PROCESSOR_TRANSCODE_CONCURRENCY: '1'
         run: |
           & .\chaturbate-dvr.exe --processor-mode --no-tunnel
           $code = $LASTEXITCODE

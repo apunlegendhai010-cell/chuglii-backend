@@ -251,25 +251,30 @@ Implemented in the processor worker without changing the recorder/queue contract
    for the same `file_hash`; `upload_journal` per-hash entries already skip hosts
    that succeeded; merged-segment names (`*.mp4.merged.mp4`) are normalized to
    `*.mp4` for the processed file.
-8. **Media pipeline — auto compression + A/V sync repair** (`processnode/media.go`):
-   ffprobe the raw master, then choose:
-   - `PROCESSOR_COMPRESS=auto` (default): stream-copy faststart remux when the source is
-     already H.264 / yuv420p / AAC stereo within the resolution bitrate cap
-     (360p 1M, 480p 1.5M, 720p 2.5M, 1080p 4M); otherwise transcode.
-   - `always`/`on`/`1`: force transcode. `off`/`false`/`0`: stream-copy only.
-   Transcode = libx264 High, yuv420p, CRF 23, preset veryfast, maxrate/bufsize at the
-   resolution cap, downscale only if height > `PROCESSOR_MAX_HEIGHT` (1080, lanczos,
-   no upscaling), AAC stereo 48 kHz 128k (`PROCESSOR_AUDIO_BITRATE`), optional
-   `PROCESSOR_LOUDNORM=true` (single-pass EBU R128 -16 LUFS).
-   Sync repair: probe start-time skew (>0.25s) and audio/video duration mismatch
-   (>1.5s / 1%) selects transcode; the audio chain runs
-   `aresample=async=1:first_pts=0` to absorb drift/timestamp gaps from merged
-   recording segments, and both paths use `-fflags +genpts`,
-   `-avoid_negative_ts make_zero`, `-max_muxing_queue_size 4096`, `+faststart`.
-   A failed encode retries once with `-err_detect ignore_err`/`+discardcorrupt`;
-   a compressed output larger than the source is discarded in favour of the source.
+8. **Media pipeline — quality-preserving processing** (`processnode/media.go`):
+   ffprobe the raw master, then choose the lightest pipeline that keeps full quality:
+   - **Lossless stream-copy** (default for every web-ready source): H.264 8-bit 4:2:0
+     (yuv420p or stream-capture yuvj420p) + AAC, at ANY resolution/bitrate, is just
+     faststart-remuxed with `-c copy -fflags +genpts -avoid_negative_ts make_zero`
+     (seconds, zero quality loss). We deliberately do **not** transcode for bitrate,
+     resolution or file size in `auto`: a 1h 1080p x264 encode on the 4-vCPU runner
+     took 15–40 min and stalled the queue.
+   - **Audio-only fix** (fast, video untouched): if audio is not AAC or the probe
+     finds A/V sync issues (start skew >0.25s or stream duration mismatch >1.5s/1%),
+     video is stream-copied and only audio is re-encoded to AAC 192k with
+     `aresample=async=1:first_pts=0` (loudnorm optional via `PROCESSOR_LOUDNORM=true`).
+   - **Full transcode** (rare: non-H.264 codec or non-4:2:0/10-bit pixel format that
+     browsers can't decode): libx264 High, yuv420p, quality-preserving CRF 18,
+     preset `faster`, source resolution kept (no downscale; `PROCESSOR_MAX_HEIGHT`
+     is opt-in), no automatic bitrate cap (`PROCESSOR_MAX_BITRATE_KBPS` opt-in),
+     audio AAC 192k. A failed encode retries once with
+     `-err_detect ignore_err`/`+discardcorrupt`. Only one full transcode runs at a
+     time (`PROCESSOR_TRANSCODE_CONCURRENCY=1`) so x264 cannot starve the other
+     workers' downloads/uploads.
+   - `PROCESSOR_COMPRESS=always` remains an explicit opt-in high-quality CRF 18
+     transcode; `off` stream-copies only. Default is `auto`.
    Encoder choices follow community consensus: H.264 + AAC + yuv420p for universal
-   playback, CRF 23 + faststart, H.265/AV1 only when devices support them
+   playback, faststart always, H.265/AV1 only when devices support them
    (Tdarr/Unmanic/FileFlows pipelines, FFmpeg H.264 encoding guides).
 9. **Corrupt-stream guard** — ffprobe validation runs on the produced video (video
    stream present, duration vs queued duration tolerance max(60s, 35%), audio/video

@@ -47,35 +47,47 @@ func mkProbe(vCodec string, w, h int, pix string, bitrate string, vStart, vDur f
 func ftoa(f float64) string { return strconv.FormatFloat(f, 'f', 3, 64) }
 
 func TestPlanProcessingAutoWebReadyCopy(t *testing.T) {
-	p := mkProbe("h264", 1280, 720, "yuv420p", "2200000", 0, 100, "aac", 2, 0, 100)
-	plan := planProcessing(p, &Config{CompressMode: "auto", MaxHeight: 1080}, 0)
-	if plan.Transcode {
-		t.Fatalf("expected stream-copy plan, got transcode: %s", plan.Reason)
+	// Normal 1080p stream capture: yuvj420p at ~7 Mbps must stream-copy (no
+	// quality reduction, no CPU-heavy encode).
+	p := mkProbe("h264", 1920, 1080, "yuvj420p", "7138000", 0, 2178, "aac", 2, 0, 2178)
+	plan := planProcessing(p, &Config{CompressMode: "auto"}, 0)
+	if plan.Transcode || plan.AudioFix {
+		t.Fatalf("expected lossless stream-copy plan, got transcode=%v audiofix=%v: %s", plan.Transcode, plan.AudioFix, plan.Reason)
+	}
+	// 1440p 6 Mbps also copies untouched.
+	p2 := mkProbe("h264", 1080, 1440, "yuvj420p", "6215000", 0, 3634, "aac", 2, 0, 3634)
+	if plan2 := planProcessing(p2, &Config{CompressMode: "auto"}, 0); plan2.Transcode || plan2.AudioFix {
+		t.Fatalf("1440p recording should stream-copy: %s", plan2.Reason)
 	}
 }
 
-func TestPlanProcessingAutoHighBitrateAndHeight(t *testing.T) {
-	p := mkProbe("h264", 2560, 1440, "yuv420p", "6500000", 0, 100, "aac", 2, 0, 100)
-	plan := planProcessing(p, &Config{CompressMode: "auto", MaxHeight: 1080}, 0)
+func TestPlanProcessingAutoNonH264TranscodeNoQualityLoss(t *testing.T) {
+	// HEVC source transcodes to H.264 at full resolution, CRF 18, no cap.
+	p := mkProbe("hevc", 2560, 1440, "yuv420p", "6500000", 0, 100, "aac", 2, 0, 100)
+	plan := planProcessing(p, &Config{CompressMode: "auto"}, 0)
 	if !plan.Transcode {
-		t.Fatal("expected transcode for 1440p 6.5Mbps source")
+		t.Fatal("expected transcode for HEVC source")
 	}
-	if plan.TargetHeight != 1080 {
-		t.Fatalf("expected target height 1080, got %d", plan.TargetHeight)
+	if plan.TargetHeight != 1440 {
+		t.Fatalf("must preserve source height 1440, got %d", plan.TargetHeight)
 	}
-	if plan.MaxBitrateKbps != 4000 {
-		t.Fatalf("expected 4000k cap, got %d", plan.MaxBitrateKbps)
+	if plan.MaxBitrateKbps != 0 {
+		t.Fatalf("must not cap bitrate by default, got %d", plan.MaxBitrateKbps)
 	}
-	if !strings.Contains(plan.Reason, "height 1440 > 1080") || !strings.Contains(plan.Reason, "bitrate") {
-		t.Fatalf("unexpected reason: %s", plan.Reason)
+	// 10-bit H.264 is not browser-safe, so it transcodes; 4:2:0 8-bit copies.
+	p10 := mkProbe("h264", 1920, 1080, "yuv420p10le", "7000000", 0, 100, "aac", 2, 0, 100)
+	if plan10 := planProcessing(p10, &Config{CompressMode: "auto"}, 0); !plan10.Transcode {
+		t.Fatal("expected transcode for 10-bit H.264")
 	}
 }
 
-func TestPlanProcessingAutoSyncIssue(t *testing.T) {
+func TestPlanProcessingAutoSyncIssueAudioOnly(t *testing.T) {
+	// Sync issues are repaired by re-encoding audio only; video stays a
+	// lossless stream copy.
 	p := mkProbe("h264", 1280, 720, "yuv420p", "2000000", 0, 100, "aac", 2, 0, 102.5)
-	plan := planProcessing(p, &Config{CompressMode: "auto", MaxHeight: 1080}, 0)
-	if !plan.Transcode || !plan.SyncIssue || !strings.Contains(plan.Reason, "sync repair") {
-		t.Fatalf("expected sync repair transcode, got %+v", plan)
+	plan := planProcessing(p, &Config{CompressMode: "auto"}, 0)
+	if plan.Transcode || !plan.AudioFix || !plan.SyncIssue || !strings.Contains(plan.Reason, "sync repair") {
+		t.Fatalf("expected audio-only sync repair, got %+v", plan)
 	}
 }
 
@@ -84,28 +96,34 @@ func TestPlanProcessingOffAndAlways(t *testing.T) {
 	if plan := planProcessing(p, &Config{CompressMode: "off"}, 0); plan.Transcode {
 		t.Fatal("off mode must not transcode")
 	}
-	plan := planProcessing(p, &Config{CompressMode: "always", MaxHeight: 1080}, 0)
-	if !plan.Transcode || plan.MaxBitrateKbps != 4000 {
+	plan := planProcessing(p, &Config{CompressMode: "always"}, 0)
+	if !plan.Transcode || plan.MaxBitrateKbps != 0 || plan.TargetHeight != 2160 {
 		t.Fatalf("always mode unexpected plan: %+v", plan)
 	}
 }
 
-func TestBuildTranscodeArgsSyncAndScale(t *testing.T) {
-	p := mkProbe("h264", 2560, 1440, "yuv420p", "6500000", 0, 100, "aac", 2, 0, 100)
-	plan := planProcessing(p, &Config{CompressMode: "auto", MaxHeight: 1080}, 0)
+func TestBuildTranscodeArgsQualityAndSync(t *testing.T) {
+	p := mkProbe("hevc", 2560, 1440, "yuv420p", "6500000", 0, 100, "aac", 2, 0, 100)
+	plan := planProcessing(p, &Config{CompressMode: "auto"}, 0)
 	args := strings.Join(buildTranscodeArgs("in.mp4", "out.mp4", plan, transcodeOpts{
-		CRF: 23, Preset: "veryfast", AudioBitrate: "128k", MaxHeight: 1080, SyncRepair: true,
+		CRF: 18, Preset: "faster", AudioBitrate: "192k", SyncRepair: true,
 	}), " ")
-	for _, want := range []string{"libx264", "-crf 23", "-pix_fmt yuv420p", "scale=-2:1080:flags=lanczos", "aresample=async=1:first_pts=0", "-c:a aac", "-movflags +faststart", "-maxrate 4000k"} {
+	for _, want := range []string{"libx264", "-crf 18", "-preset faster", "-pix_fmt yuv420p", "aresample=async=1:first_pts=0", "-c:a aac", "-b:a 192k", "-movflags +faststart"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("transcode args missing %q: %s", want, args)
 		}
 	}
-	same := mkProbe("h264", 1280, 720, "yuv420p", "2000000", 0, 100, "aac", 2, 0, 100)
-	plan2 := planProcessing(same, &Config{CompressMode: "always", MaxHeight: 1080}, 0)
-	args2 := strings.Join(buildTranscodeArgs("in.mp4", "out.mp4", plan2, transcodeOpts{CRF: 23, Preset: "veryfast", MaxHeight: 1080}), " ")
-	if strings.Contains(args2, "scale=") {
-		t.Errorf("should not upscale/scale 720p source: %s", args2)
+	for _, bad := range []string{"scale=", "-maxrate", "-ac 2"} {
+		if strings.Contains(args, bad) {
+			t.Errorf("quality-preserving transcode must not contain %q: %s", bad, args)
+		}
+	}
+	// Optional explicit downscale still works when configured.
+	scaled := strings.Join(buildTranscodeArgs("in.mp4", "out.mp4", plan, transcodeOpts{
+		CRF: 18, Preset: "faster", AudioBitrate: "192k", MaxHeight: 1080, SyncRepair: true,
+	}), " ")
+	if !strings.Contains(scaled, "scale=-2:1080:flags=lanczos") {
+		t.Errorf("explicit MaxHeight should scale: %s", scaled)
 	}
 }
 
@@ -135,7 +153,7 @@ func TestPrepareVideoEndToEnd(t *testing.T) {
 	defer cancel()
 
 	out := filepath.Join(dir, "out.mp4")
-	got, err := prepareVideo(ctx, raw, out, 3.0, &Config{CompressMode: "always", CRF: 26, Preset: "ultrafast", MaxHeight: 1080, MaxBitrateKbps: 1500}, logf, warnf)
+	got, err := prepareVideo(ctx, raw, out, 3.0, &Config{CompressMode: "always", CRF: 20, Preset: "ultrafast", MaxHeight: 0, MaxBitrateKbps: 0}, logf, warnf)
 	if err != nil {
 		t.Fatalf("prepareVideo always: %v", err)
 	}

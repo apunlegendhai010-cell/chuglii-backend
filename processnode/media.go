@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/teacat/chaturbate-dvr/config"
@@ -98,7 +99,9 @@ func probeMedia(ctx context.Context, path string) (*mediaProbe, error) {
 
 // processingPlan describes the chosen media pipeline for one recording.
 type processingPlan struct {
-	Transcode      bool
+	Transcode      bool // full video transcode (only for non-H.264 / incompatible sources)
+	AudioFix       bool // stream-copy video + re-encode/fix audio only (fast, lossless video)
+	HasAudio       bool
 	Reason         string
 	VideoCodec     string
 	Width          int
@@ -111,25 +114,12 @@ type processingPlan struct {
 	SyncDetail     string
 }
 
-// bitrateCapForHeight returns the bitrate (kbps) above which a source is
-// considered wasteful and worth re-encoding. Tuned for web playback: 720p
-// streams are typically delivered around 2.5 Mbps, 1080p around 4 Mbps.
-func bitrateCapForHeight(height int) int {
-	switch {
-	case height <= 0:
-		return 4000
-	case height <= 360:
-		return 1000
-	case height <= 480:
-		return 1500
-	case height <= 720:
-		return 2500
-	case height <= 1080:
-		return 4000
-	default:
-		return 4000
-	}
-}
+// Quality policy: never re-encode or downscale a recording that is already
+// web-playable H.264 8-bit 4:2:0. Such files take the lossless stream-copy
+// remux path (seconds). Bitrate is deliberately NOT a transcode trigger and
+// no automatic maxrate cap / downscale is applied — a 1h 1080p x264 encode on
+// the 4-vCPU runner costs 15–40 min, which stalled the queue, and lowering
+// bitrate/resolution would reduce quality.
 
 // planProcessing decides between lossless faststart remux and a compressed /
 // normalized transcode. In "off" mode it never transcodes; in "always" mode it
@@ -138,7 +128,7 @@ func bitrateCapForHeight(height int) int {
 func planProcessing(p *mediaProbe, cfg *Config, fileSize int64) processingPlan {
 	plan := processingPlan{}
 	vCodec, w, h, pix, vStart, vDur, _ := p.video()
-	aCodec, aCh, aStart, aDur, hasAudio := p.audio()
+	aCodec, _, aStart, aDur, hasAudio := p.audio()
 	plan.VideoCodec = vCodec
 	plan.Width = w
 	plan.Height = h
@@ -151,7 +141,7 @@ func planProcessing(p *mediaProbe, cfg *Config, fileSize int64) processingPlan {
 	}
 
 	mode := "auto"
-	maxHeight := 1080
+	maxHeight := 0
 	if cfg != nil {
 		if cfg.CompressMode != "" {
 			mode = strings.ToLower(strings.TrimSpace(cfg.CompressMode))
@@ -163,6 +153,7 @@ func planProcessing(p *mediaProbe, cfg *Config, fileSize int64) processingPlan {
 		}
 	}
 
+	plan.HasAudio = hasAudio
 	// Sync diagnostics: stream start skew or audio/video duration mismatch.
 	// Merged capture segments frequently leave a gap or drift behind.
 	if hasAudio {
@@ -181,52 +172,63 @@ func planProcessing(p *mediaProbe, cfg *Config, fileSize int64) processingPlan {
 		}
 	}
 
+	// No downscaling by default: keep the source resolution exactly. A caller
+	// can still opt in with PROCESSOR_MAX_HEIGHT explicitly.
 	plan.TargetHeight = h
-	if h > maxHeight {
+	if maxHeight > 0 && h > maxHeight {
 		plan.TargetHeight = maxHeight
 	}
+
+	// Source compatibility for fast stream-copy: H.264 8-bit 4:2:0 (full-range
+	// yuvj420p comes straight from stream capture and plays in browsers) + AAC.
+	// Higher resolutions / bitrates stay untouched — no quality reduction.
+	videoOK := strings.EqualFold(vCodec, "h264") &&
+		(pix == "" || strings.EqualFold(pix, "yuv420p") || strings.EqualFold(pix, "yuvj420p"))
+	audioOK := !hasAudio || aCodec == "aac"
 
 	switch mode {
 	case "off", "false", "0", "no":
 		plan.Transcode = false
 		plan.Reason = "compress off — stream-copy remux"
-		return plan
 	case "always", "true", "1", "yes", "on":
+		// Explicit opt-in compression: quality-preserving CRF (default 18),
+		// full source resolution, no automatic bitrate cap.
 		plan.Transcode = true
-		plan.MaxBitrateKbps = bitrateCapForHeight(h)
-		plan.Reason = "compress always"
+		plan.Reason = "compress always (quality-preserving CRF)"
 	default: // auto
-		cap := bitrateCapForHeight(h)
-		plan.MaxBitrateKbps = cap
-		var reasons []string
+		var videoReasons []string
 		if !strings.EqualFold(vCodec, "h264") {
-			reasons = append(reasons, "video codec "+vCodec+" ≠ h264")
+			videoReasons = append(videoReasons, "video codec "+vCodec+" ≠ h264")
 		}
-		if pix != "" && !strings.EqualFold(pix, "yuv420p") {
-			reasons = append(reasons, "pix_fmt "+pix+" ≠ yuv420p")
+		if pix != "" && !strings.EqualFold(pix, "yuv420p") && !strings.EqualFold(pix, "yuvj420p") {
+			videoReasons = append(videoReasons, "pix_fmt "+pix+" not 8-bit 4:2:0")
 		}
-		if h > maxHeight {
-			reasons = append(reasons, fmt.Sprintf("height %d > %d", h, maxHeight))
+		if len(videoReasons) > 0 {
+			plan.Transcode = true
+			plan.Reason = strings.Join(videoReasons, "; ")
+			break
 		}
-		if plan.Bitrate > 0 && plan.Bitrate/1000 > int64(cap) {
-			reasons = append(reasons, fmt.Sprintf("bitrate %dk > %dk cap", plan.Bitrate/1000, cap))
-		}
-		if hasAudio && (aCodec != "aac" || aCh > 2) {
-			reasons = append(reasons, fmt.Sprintf("audio %s/%dch not aac/stereo", aCodec, aCh))
+		var audioReasons []string
+		if hasAudio && aCodec != "aac" {
+			audioReasons = append(audioReasons, "audio codec "+aCodec+" ≠ aac")
 		}
 		if plan.SyncIssue {
-			reasons = append(reasons, "sync repair: "+plan.SyncDetail)
+			audioReasons = append(audioReasons, "sync repair: "+plan.SyncDetail)
 		}
-		if len(reasons) > 0 {
-			plan.Transcode = true
-			plan.Reason = strings.Join(reasons, "; ")
+		if len(audioReasons) > 0 {
+			plan.AudioFix = true
+			plan.Reason = "audio-only fix (video stream-copied): " + strings.Join(audioReasons, "; ")
+		} else if !audioOK || !videoOK {
+			plan.AudioFix = !videoOK
+			plan.Reason = "normalization"
 		} else {
 			plan.Transcode = false
-			plan.Reason = "already web H.264/AAC within bitrate cap — stream-copy remux"
+			plan.Reason = fmt.Sprintf("web-ready H.264/AAC at %.0fkbps — lossless stream-copy remux", float64(plan.Bitrate)/1000)
 		}
 	}
-	if mode == "auto" && plan.MaxBitrateKbps == 0 {
-		plan.MaxBitrateKbps = bitrateCapForHeight(h)
+	if cfg != nil && cfg.MaxBitrateKbps > 0 && (plan.Transcode || plan.AudioFix) {
+		// Only when the operator explicitly configured a cap.
+		plan.MaxBitrateKbps = cfg.MaxBitrateKbps
 	}
 	return plan
 }
@@ -250,14 +252,14 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 		rawSize = st0.Size()
 	}
 	plan := planProcessing(probe, cfg, rawSize)
-	logf("processing: video plan: transcode=%v (%s) [%dx%d %s %.0fkbps]",
-		plan.Transcode, plan.Reason, plan.Width, plan.Height, plan.VideoCodec, float64(plan.Bitrate)/1000)
+	logf("processing: video plan: transcode=%v audiofix=%v (%s) [%dx%d %s %.0fkbps]",
+		plan.Transcode, plan.AudioFix, plan.Reason, plan.Width, plan.Height, plan.VideoCodec, float64(plan.Bitrate)/1000)
 
-	crf := 23
-	preset := "veryfast"
-	audioBitrate := "128k"
+	crf := 18
+	preset := "faster"
+	audioBitrate := "192k"
 	loudnorm := false
-	maxHeight := 1080
+	maxHeight := 0 // 0 = keep source resolution (no downscale)
 	if cfg != nil {
 		if cfg.CRF > 0 {
 			crf = cfg.CRF
@@ -272,6 +274,23 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 		if cfg.MaxHeight > 0 {
 			maxHeight = cfg.MaxHeight
 		}
+	}
+	// If auto mode only needs an audio repair, stream-copy the video (no
+	// quality loss) and re-encode/fix audio only — seconds instead of an
+	// hour-long decode/encode.
+	if plan.AudioFix && !plan.Transcode {
+		if err := runFFmpeg(ctx, buildAudioFixArgs(rawPath, outPath, plan, audioBitrate, loudnorm), warnf); err == nil {
+			if verr := validateMediaOutput(ctx, outPath, expectedDur); verr == nil {
+				return outPath, nil
+			} else {
+				warnf("processing: audio-fix output failed validation: %v — escalating to transcode", verr)
+			}
+		} else {
+			warnf("processing: audio-only fix failed: %v — escalating to transcode", err)
+		}
+		plan.Transcode = true
+		plan.AudioFix = false
+		plan.Reason = "audio fix failed — escalated to transcode"
 	}
 
 	if !plan.Transcode {
@@ -292,6 +311,14 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 			return outPath, fmt.Errorf("stream-copy remux failed and transcode is disabled")
 		}
 	}
+
+	// Cap concurrent full transcodes (default 1) so x264 does not starve the
+	// other workers' downloads/uploads on the 4-vCPU runner.
+	release, ok := acquireTranscodeSlot(ctx, cfg)
+	if !ok {
+		return outPath, ctx.Err()
+	}
+	defer release()
 
 	args := buildTranscodeArgs(rawPath, outPath, plan, transcodeOpts{
 		CRF: crf, Preset: preset, AudioBitrate: audioBitrate,
@@ -314,16 +341,18 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 	if err := validateMediaOutput(ctx, outPath, expectedDur); err != nil {
 		return outPath, fmt.Errorf("transcoded output invalid: %w", err)
 	}
-	// Never ship a "compressed" file larger than the source.
-	if st, err := os.Stat(outPath); err == nil && rawSize > 0 && st.Size() > rawSize {
-		warnf("processing: transcoded output (%d bytes) larger than source (%d bytes) — keeping source", st.Size(), rawSize)
-		os.Remove(outPath)
-		return outPath, fmt.Errorf("transcoded output larger than source")
-	}
+	// Quality comes first: a high-quality transcode (CRF 18) may legitimately
+	// be larger than a heavily compressed source; log the size change and keep
+	// the playable output either way.
 	if st, err := os.Stat(outPath); err == nil && rawSize > 0 {
-		logf("processing: compression: %.1f MB → %.1f MB (%.0f%% smaller)",
-			float64(rawSize)/(1<<20), float64(st.Size())/(1<<20),
-			100*(1-float64(st.Size())/float64(rawSize)))
+		pct := 100 * (1 - float64(st.Size())/float64(rawSize))
+		if pct >= 0 {
+			logf("processing: transcode size: %.1f MB → %.1f MB (%.0f%% smaller)",
+				float64(rawSize)/(1<<20), float64(st.Size())/(1<<20), pct)
+		} else {
+			logf("processing: transcode size: %.1f MB → %.1f MB (%.0f%% larger, higher quality)",
+				float64(rawSize)/(1<<20), float64(st.Size())/(1<<20), -pct)
+		}
 	}
 	return outPath, nil
 }
@@ -355,6 +384,64 @@ func buildRemuxArgs(in, out string) []string {
 	}
 }
 
+// transcodeSem serialises CPU-heavy x264 transcodes across workers.
+var (
+	transcodeSemMu sync.Mutex
+	transcodeSem   chan struct{}
+	transcodeSemN  int
+)
+
+func acquireTranscodeSlot(ctx context.Context, cfg *Config) (func(), bool) {
+	n := 1
+	if cfg != nil && cfg.TranscodeConcurrency > 0 {
+		n = cfg.TranscodeConcurrency
+	}
+	transcodeSemMu.Lock()
+	if transcodeSem == nil || transcodeSemN != n {
+		transcodeSem = make(chan struct{}, n)
+		transcodeSemN = n
+	}
+	sem := transcodeSem
+	transcodeSemMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	case <-ctx.Done():
+		return func() {}, false
+	}
+}
+
+// buildAudioFixArgs stream-copies the video (zero quality loss) and only
+// re-encodes audio to AAC (192k default) with async resample to repair
+// drift/timestamp gaps from merged recording segments.
+func buildAudioFixArgs(in, out string, plan processingPlan, audioBitrate string, loudnorm bool) []string {
+	args := []string{
+		"-y", "-hide_banner", "-loglevel", "error", "-nostats",
+		"-fflags", "+genpts",
+		"-i", in,
+		"-map", "0:v:0", "-map", "0:a:0?",
+		"-c:v", "copy",
+	}
+	var af []string
+	af = append(af, "aresample=async=1:first_pts=0")
+	if loudnorm {
+		af = append(af, "loudnorm=I=-16:TP=-1.5:LRA=11")
+	}
+	if audioBitrate == "" {
+		audioBitrate = "192k"
+	}
+	args = append(args,
+		"-af", strings.Join(af, ","),
+		"-c:a", "aac",
+		"-b:a", audioBitrate,
+		"-movflags", "+faststart",
+		"-avoid_negative_ts", "make_zero",
+		"-max_muxing_queue_size", "4096",
+		"-f", "mp4", out,
+	)
+	return args
+}
+
 // buildTranscodeArgs builds the compression + normalization command:
 //   - H.264 High / yuv420p for universal browser/phone playback
 //   - CRF (default 23) bounded by maxrate/bufsize for predictable size
@@ -371,7 +458,8 @@ func buildTranscodeArgs(in, out string, plan processingPlan, o transcodeOpts) []
 	}
 	args = append(args, "-i", in, "-map", "0:v:0", "-map", "0:a:0?")
 
-	// Video filters: scale down only when needed, always force yuv420p.
+	// Video filters: no scaling by default (keep source resolution); only scale
+	// when the operator explicitly configured MaxHeight. Force yuv420p.
 	var vf []string
 	if o.MaxHeight > 0 && plan.Height > o.MaxHeight {
 		vf = append(vf, fmt.Sprintf("scale=-2:%d:flags=lanczos", o.MaxHeight))
@@ -406,13 +494,21 @@ func buildTranscodeArgs(in, out string, plan processingPlan, o transcodeOpts) []
 	}
 	audioBitrate := o.AudioBitrate
 	if audioBitrate == "" {
-		audioBitrate = "128k"
+		audioBitrate = "192k"
+	}
+	if !plan.HasAudio {
+		args = append(args,
+			"-an",
+			"-movflags", "+faststart",
+			"-avoid_negative_ts", "make_zero",
+			"-max_muxing_queue_size", "4096",
+			"-f", "mp4", out,
+		)
+		return args
 	}
 	args = append(args,
 		"-c:a", "aac",
 		"-b:a", audioBitrate,
-		"-ac", "2",
-		"-ar", "48000",
 		"-movflags", "+faststart",
 		"-avoid_negative_ts", "make_zero",
 		"-max_muxing_queue_size", "4096",

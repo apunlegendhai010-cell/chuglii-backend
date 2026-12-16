@@ -62,10 +62,13 @@ type Config struct {
 	Compress       bool // legacy alias: true → always
 	CRF            int
 	Preset         string
-	MaxHeight      int
-	MaxBitrateKbps int // 0 = auto cap by resolution
+	MaxHeight      int // 0 = keep source resolution (no downscale)
+	MaxBitrateKbps int // 0 = no bitrate cap (quality-preserving)
 	AudioBitrate   string
 	Loudnorm       bool
+	// TranscodeConcurrency caps how many workers may run a full x264 transcode
+	// at once (default 1: one encode uses all 4 runner cores).
+	TranscodeConcurrency int
 	// CacheKeepGB bounds the retained raw-master cache (resume + same-hash
 	// dedup). Partial .part files are kept for resume regardless.
 	CacheKeepGB int
@@ -81,23 +84,24 @@ type Config struct {
 // DefaultConfig returns the processing-node defaults.
 func DefaultConfig() Config {
 	return Config{
-		NodeID:       "node-6",
-		WorkDir:      "D:\\videos",
-		PollInterval: 20 * time.Second,
-		MaxAttempts:  5,
-		RetryBackoff: 10 * time.Minute,
-		Workers:      3,
-		JobTimeout:   60 * time.Minute,
-		MinFreeGB:    20,
-		CompressMode: "auto",
-		CRF:          23,
-		Preset:       "veryfast",
-		MaxHeight:    1080,
-		AudioBitrate: "128k",
-		CacheKeepGB:  15,
-		RecoverAfter: time.Hour,
-		BacklogAlert: 25,
-		Logger:       stdLogger{},
+		NodeID:               "node-6",
+		WorkDir:              "D:\\videos",
+		PollInterval:         20 * time.Second,
+		MaxAttempts:          5,
+		RetryBackoff:         10 * time.Minute,
+		Workers:              3,
+		JobTimeout:           60 * time.Minute,
+		MinFreeGB:            20,
+		CompressMode:         "auto",
+		CRF:                  18,
+		Preset:               "faster",
+		MaxHeight:            0,
+		AudioBitrate:         "192k",
+		CacheKeepGB:          15,
+		RecoverAfter:         time.Hour,
+		BacklogAlert:         25,
+		TranscodeConcurrency: 1,
+		Logger:               stdLogger{},
 	}
 }
 
