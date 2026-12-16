@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 350
     permissions:
       contents: read
+      actions: write
     env:
       MINI_ENV: ${{ secrets.MINI_ENV }}
       PROCESSOR_MODE: 'true'
@@ -103,3 +104,15 @@ jobs:
           $code = $LASTEXITCODE
           Write-Host "processor exited with code $code"
           exit 0
+
+      # Chain the next session (queues behind this run via the concurrency
+      # group) so the node is continuously available; node-watchman is the
+      # backstop if this dispatch fails.
+      - name: Dispatch next processor session
+        if: always() && !cancelled()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run processor.yml --repo "${{ github.repository }}" --ref main -f triggered_by=self-chain
+          if ($LASTEXITCODE -ne 0) { Write-Host "WARN: self-chain dispatch failed (node-watchman will re-dispatch)" }
