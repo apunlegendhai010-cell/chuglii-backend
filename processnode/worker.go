@@ -159,8 +159,9 @@ func Run(ctx context.Context, cfg Config) error {
 	go heartbeatLoop(ctx, client, &cfg)
 	go maintenanceLoop(ctx, client, &cfg)
 
-	cfg.Logger.Info("[%s] processing node started — work dir %s, %d worker(s), poll %s, job timeout %s",
-		cfg.NodeID, cfg.WorkDir, cfg.Workers, cfg.PollInterval, cfg.JobTimeout)
+	LogStartupBanner(&cfg)
+	cfg.Logger.Info("[%s] processing node online — %d worker(s), poll %s, job timeout %s",
+		cfg.NodeID, cfg.Workers, cfg.PollInterval, cfg.JobTimeout)
 
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.Workers; i++ {

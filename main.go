@@ -39,6 +39,21 @@ var tunnelCancel atomic.Value
 // diskMonitorStop is closed during graceful shutdown to stop the background disk monitor.
 var diskMonitorStop = make(chan struct{})
 
+// prettyProcessorMode is true when this process runs as the dedicated
+// processing node (node-6). It switches bootstrap output onto the styled
+// logger and replaces the big ASCII logo with a compact banner.
+var prettyProcessorMode bool
+
+// procLog routes startup lines through the styled logger in processor mode
+// and keeps the original plain output on recording nodes.
+func procLog(format string, a ...any) {
+	if prettyProcessorMode {
+		log.Printf(format, a...)
+		return
+	}
+	fmt.Printf(format, a...)
+}
+
 const logo = `
  ██████╗██╗  ██╗ █████╗ ████████╗██╗   ██╗██████╗ ██████╗  █████╗ ████████╗███████╗
 ██╔════╝██║  ██║██╔══██╗╚══██╔══╝██║   ██║██╔══██╗██╔══██╗██╔══██╗╚══██╔══╝██╔════╝
@@ -184,6 +199,15 @@ func autoRefreshCookiesAndReload() {
 
 func main() {
 	loadDotEnv(".env")
+
+	for _, a := range os.Args[1:] {
+		if a == "--processor-mode" {
+			prettyProcessorMode = true
+		}
+	}
+	if strings.EqualFold(os.Getenv("PROCESSOR_MODE"), "true") {
+		prettyProcessorMode = true
+	}
 	// package init() ran before .env was loaded, so re-derive the cached node
 	// id / pool mode now that NODE_ID & GITHUB_REPOSITORY are present. Keeps
 	// NodeID(), the per-node cookie key, and the coordinator in sync.
@@ -655,15 +679,19 @@ func start(c *cli.Context) error {
 	// Capture all stdout/stderr output so it is available via GET /api/logs
 	// and the /logs page. Must run before any logging or the web router.
 	logs.Install()
-	fmt.Println(logo)
-	fmt.Println("[startup] log capture enabled — view logs at /logs (API: /api/logs)")
+	if prettyProcessorMode {
+		processnode.EnablePrettyLogging()
+	} else {
+		fmt.Println(logo)
+		fmt.Println("[startup] log capture enabled — view logs at /logs (API: /api/logs)")
+	}
 
 	var err error
 	server.Config, err = config.New(c)
 	if err != nil {
 		return fmt.Errorf("new config: %w", err)
 	}
-	fmt.Printf("[startup] config loaded in %v\n", time.Since(started).Round(time.Millisecond))
+	procLog("[bootstrap] config loaded in %v\n", time.Since(started).Round(time.Millisecond))
 
 	// Apply upload throughput tuning before any upload goroutines start.
 	// Every pool is VM-sized: derived from this runner's vCPU count
@@ -690,15 +718,17 @@ func start(c *cli.Context) error {
 	uploader.SetHostConcurrencyTiered(goFile, other)
 	uploader.SetDisabledHosts(server.Config.DisabledUploadHosts)
 	if len(server.Config.DisabledUploadHosts) > 0 {
-		fmt.Printf("[startup] disabled upload hosts (never attempted): %v\n", server.Config.DisabledUploadHosts)
+		procLog("[bootstrap] disabled upload hosts (never attempted): %v\n", server.Config.DisabledUploadHosts)
 	}
 	uploader.SetAnonMP4ViewBase(server.Config.AnonMP4ViewBase)
 	if server.Config.AnonMP4ViewBase != "" {
-		fmt.Printf("[startup] AnonMP4 archive links normalized to %s\n", server.Config.AnonMP4ViewBase)
+		procLog("[bootstrap] AnonMP4 archive links normalized to %s\n", server.Config.AnonMP4ViewBase)
 	}
 	channel.SetPipelineWorkers(pipelineW)
-	fmt.Printf("[startup] upload concurrency (VM-sized, %d vCPU): %d files max, %d/%d per host (GoFile/other), %d retry workers, %d pipelines/channel\n",
-		runtime.NumCPU(), uploadSem, goFile, other, retryW, pipelineW)
+	if !prettyProcessorMode {
+		fmt.Printf("[startup] upload concurrency (VM-sized, %d vCPU): %d files max, %d/%d per host (GoFile/other), %d retry workers, %d pipelines/channel\n",
+			runtime.NumCPU(), uploadSem, goFile, other, retryW, pipelineW)
+	}
 
 	processorMode := c.Bool("processor-mode") || strings.EqualFold(os.Getenv("PROCESSOR_MODE"), "true")
 
@@ -713,10 +743,20 @@ func start(c *cli.Context) error {
 
 	// Load cookies from Supabase if available (overrides .env)
 	if server.Config.SupabaseURL != "" && server.Config.SupabaseAPIKey != "" {
-		fmt.Println("📦 Loading cookies from Supabase...")
+		if prettyProcessorMode {
+			log.Printf("[bootstrap] loading cookies + settings from Supabase")
+		} else {
+			fmt.Println("📦 Loading cookies from Supabase...")
+		}
 		if err := server.LoadSettings(); err != nil {
-			fmt.Printf("⚠️  Failed to load cookies from Supabase: %v\n", err)
-			fmt.Println("   Falling back to .env cookies")
+			if prettyProcessorMode {
+				log.Printf("[bootstrap] Supabase settings load failed: %v (using .env)", err)
+			} else {
+				fmt.Printf("⚠️  Failed to load cookies from Supabase: %v\n", err)
+				fmt.Println("   Falling back to .env cookies")
+			}
+		} else if prettyProcessorMode {
+			log.Printf("[bootstrap] cookies + settings loaded from Supabase")
 		} else {
 			fmt.Println("✅ Cookies loaded from Supabase")
 		}
@@ -724,7 +764,11 @@ func start(c *cli.Context) error {
 		// upload credentials set in .env survive on subsequent runs where .env
 		// is absent (e.g. GitHub Actions). Best-effort — a failure here is not fatal.
 		if err := server.SaveSettings(); err != nil {
-			fmt.Printf("⚠️  Failed to persist merged settings to Supabase: %v\n", err)
+			if prettyProcessorMode {
+				log.Printf("[bootstrap] persist merged settings failed: %v", err)
+			} else {
+				fmt.Printf("⚠️  Failed to persist merged settings to Supabase: %v\n", err)
+			}
 		}
 
 		// AFFILIATE_WM is seeded into the global dvr_settings blob on every

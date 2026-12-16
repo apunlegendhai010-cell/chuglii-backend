@@ -1,12 +1,12 @@
 name: Processor Node (node-6)
-run-name: Processor Node${{ github.event.inputs.triggered_by && format(' ({0})', github.event.inputs.triggered_by) || '' }}
+run-name: "Processor Node · ${{ inputs.triggered_by || 'manual' }} · #${{ github.run_number }}"
 
 # Dedicated processing node. NEVER records, holds no channel and is never
 # assigned one (role='processor' in the nodes table; the assignment
 # controller skips it). Each session claims queued recordings from
-# processing_queue, downloads the master copy from the master-archive hosts
-# (Uploadg / Origrid), processes the video with FFmpeg (faststart remux +
-# thumbnails/sprite/preview) and uploads it to every playback video host.
+# processing_queue, downloads the master copy from the master-archive hosts,
+# processes the video with FFmpeg (lossless faststart remux + thumbnails) and
+# uploads it to every playback video host.
 #
 # node-watchman dispatches this workflow whenever no session is running.
 on:
@@ -23,9 +23,6 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-  # Stay under the 6h GitHub job cap; the processor exits cleanly at this
-  # deadline and the next session continues from the queue.
-  SESSION_DURATION: '330m'
 
 jobs:
   processor:
@@ -34,51 +31,51 @@ jobs:
     permissions:
       contents: read
       actions: write
-    env:
-      GOCACHE: ${{ github.workspace }}/.gocache
-      MINI_ENV: ${{ secrets.MINI_ENV }}
-      PROCESSOR_MODE: 'true'
-      REFRESH_COOKIES: 'false'
-      NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
-      PROCESSOR_WORK_DIR: 'D:/videos'
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-      SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
-      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-      DATABASE_PASSWORD: ${{ secrets.DATABASE_PASSWORD }}
-      DISABLED_UPLOAD_HOSTS: ${{ secrets.DISABLED_UPLOAD_HOSTS }}
-      UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
-      ORIGRID_API_KEY: ${{ secrets.ORIGRID_API_KEY }}
-      HXFILE_API_KEY: ${{ secrets.HXFILE_API_KEY }}
-      FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
-      VOESX_API_KEY: ${{ secrets.VOESX_API_KEY }}
-
     steps:
-      - name: Init
-        shell: powershell
+      # ── 1. bootstrap ─────────────────────────────────────────────────────
+      - name: 'Bootstrap · runner'
+        shell: pwsh
         run: |
+          $sha = if ($env:GITHUB_SHA) { $env:GITHUB_SHA.Substring(0, 7) } else { 'unknown' }
+          Write-Host ""
+          Write-Host "  ==============================================================" -ForegroundColor DarkCyan
+          Write-Host "   PROCESSOR NODE  ·  GitHub Actions session" -ForegroundColor Cyan
+          Write-Host "  ==============================================================" -ForegroundColor DarkCyan
+          Write-Host "   run       #$env:GITHUB_RUN_NUMBER"
+          Write-Host "   trigger   ${{ inputs.triggered_by || 'manual' }}"
+          Write-Host "   commit    $sha"
+          Write-Host "   runner    $env:RUNNER_NAME"
+          Write-Host ""
           Get-Process chaturbate-dvr -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           echo "START_TIME=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          echo "START_UTC=$([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))" >> $env:GITHUB_ENV
+          echo "PROCESSOR_EXIT_CODE=" >> $env:GITHUB_ENV
 
-      - uses: actions/checkout@v5
+      - name: 'Source · checkout'
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          show-progress: false
 
-      # Write the node .env blob (same MINI_ENV secret the recording nodes use);
-      # the binary's loadDotEnv(".env") picks it up at startup.
-      - name: Write .env from MINI_ENV
+      - name: 'Config · write .env'
         shell: pwsh
+        env:
+          MINI_ENV: ${{ secrets.MINI_ENV }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:MINI_ENV)) { Write-Warning "MINI_ENV secret is empty" }
           $text = ($env:MINI_ENV -replace "`r`n", "`n")
           [System.IO.File]::WriteAllText("$PWD/.env", $text, (New-Object System.Text.UTF8Encoding($false)))
-          Write-Host "[.env] written ($($text.Length) chars)"
+          Write-Host "  .env written ($($text.Length) chars)" -ForegroundColor DarkGray
 
-      - name: Cache Go modules
+      # ── 2. caches + toolchains ───────────────────────────────────────────
+      - name: 'Cache · Go modules'
         id: cache-gomod
         uses: actions/cache@v4
         with:
           path: C:/Users/runneradmin/go/pkg/mod
           key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
-      - name: Cache Go build cache
+      - name: 'Cache · Go build'
         id: cache-gobuild
         uses: actions/cache@v4
         with:
@@ -88,27 +85,44 @@ jobs:
             go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
             go-build-${{ runner.os }}-
 
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
+      - name: 'Toolchain · Go 1.26'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $goRoot = 'C:/go-toolchain'
+          if (Test-Path "$goRoot/bin/go.exe") {
+            Write-Host "  Go toolchain already present" -ForegroundColor DarkGray
+          } else {
+            $t0 = Get-Date
+            Write-Host "  Downloading Go 1.26.0 ..." -ForegroundColor DarkGray
+            $zip = "$env:RUNNER_TEMP/go.zip"
+            Invoke-WebRequest -Uri 'https://go.dev/dl/go1.26.0.windows-amd64.zip' -OutFile $zip -UseBasicParsing
+            $extract = 'C:/go-extract'
+            Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $extract | Out-Null
+            & tar.exe -xf $zip -C $extract
+            if ($LASTEXITCODE -ne 0) { Expand-Archive -Path $zip -DestinationPath $extract -Force }
+            Move-Item "$extract/go" $goRoot -Force
+            Remove-Item $zip -Force -ErrorAction SilentlyContinue
+            Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host ("  Go installed in {0:N1}s" -f ((Get-Date) - $t0).TotalSeconds) -ForegroundColor DarkGray
+          }
+          echo "$goRoot/bin" >> $env:GITHUB_PATH
+          & "$goRoot/bin/go.exe" version
 
-      # Cache the real FFmpeg/FFprobe binaries across sessions (choco install
-      # takes ~22s every boot otherwise). Note: do NOT copy the chocolatey
-      # shims from chocolatey/bin — they are shims with relative paths and
-      # fail with exit -1 (0xffffffff) outside their install dir; copy the
-      # real exes from chocolatey/lib/ffmpeg/tools instead.
-      - name: Cache FFmpeg
+      - name: 'Cache · FFmpeg'
         id: cache-ffmpeg
         uses: actions/cache@v4
         with:
           path: C:/ffmpeg-bin
           key: ffmpeg-win64-real-v2
 
-      - name: Install FFmpeg
+      - name: 'Toolchain · FFmpeg'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $dir = 'C:/ffmpeg-bin'
           $ok = (Test-Path "$dir/ffmpeg.exe") -and (Test-Path "$dir/ffprobe.exe")
           if ($ok) {
@@ -118,12 +132,15 @@ jobs:
             } catch { $ok = $false }
           }
           if (-not $ok) {
+            Write-Host "  Cache miss — installing FFmpeg via Chocolatey ..." -ForegroundColor Yellow
             Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
             $tools = 'C:/ProgramData/chocolatey/lib/ffmpeg/tools'
             $existing = Get-ChildItem $tools -Recurse -Filter ffmpeg.exe -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $existing) {
-              choco install ffmpeg -y --no-progress
+              $log = "$env:RUNNER_TEMP/choco-ffmpeg.log"
+              & choco install ffmpeg -y --no-progress *> $log
+              if ($LASTEXITCODE -ne 0) { Get-Content $log; throw "choco install ffmpeg failed" }
             }
             $ff = Get-ChildItem $tools -Recurse -Filter ffmpeg.exe | Select-Object -First 1
             $fp = Get-ChildItem $tools -Recurse -Filter ffprobe.exe | Select-Object -First 1
@@ -132,43 +149,68 @@ jobs:
             Copy-Item $fp.FullName "$dir/ffprobe.exe" -Force
           }
           echo $dir >> $env:GITHUB_PATH
-          & "$dir/ffmpeg.exe" -version | Select-Object -First 1
-          & "$dir/ffprobe.exe" -version | Select-Object -First 1
+          $v = (& "$dir/ffmpeg.exe" -version | Select-Object -First 1)
+          Write-Host "  $v" -ForegroundColor DarkGray
 
-      # Save caches right after they are built so even a cancelled/restarted
-      # session leaves a warm cache for the next boot.
-      - name: Save FFmpeg cache
+      - name: 'Cache · save FFmpeg'
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:/ffmpeg-bin
           key: ffmpeg-win64-real-v2
 
-      - name: Build processor binary
+      # ── 3. build ─────────────────────────────────────────────────────────
+      - name: 'Build · processor binary'
         shell: pwsh
+        env:
+          GOCACHE: ${{ github.workspace }}/.gocache
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path D:/videos | Out-Null
-          go build -o chaturbate-dvr.exe .
+          $t0 = Get-Date
+          $out = & go build -o chaturbate-dvr.exe . 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            $out | Write-Host
+            throw "go build failed with exit code $LASTEXITCODE"
+          }
           if (-not (Test-Path chaturbate-dvr.exe)) { throw "build produced no binary" }
-          Write-Host "built $((Get-Item chaturbate-dvr.exe).Length) bytes"
+          $mb = [math]::Round((Get-Item chaturbate-dvr.exe).Length / 1MB, 1)
+          $sec = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+          Write-Host "  OK  built chaturbate-dvr.exe  ($mb MB in ${sec}s)" -ForegroundColor Green
 
-      - name: Save Go module cache
+      - name: 'Cache · save Go modules'
         if: steps.cache-gomod.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:/Users/runneradmin/go/pkg/mod
           key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
-      - name: Save Go build cache
+      - name: 'Cache · save Go build'
         if: steps.cache-gobuild.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .gocache
           key: go-build-${{ runner.os }}-${{ hashFiles('go.sum', '**/*.go') }}
 
-      - name: Run processing node
+      # ── 4. run ───────────────────────────────────────────────────────────
+      - name: 'Run · processing node'
         shell: pwsh
         env:
+          SESSION_DURATION: '330m'
+          PROCESSOR_MODE: 'true'
+          REFRESH_COOKIES: 'false'
+          NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
+          PROCESSOR_WORK_DIR: 'D:/videos'
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          DATABASE_PASSWORD: ${{ secrets.DATABASE_PASSWORD }}
+          DISABLED_UPLOAD_HOSTS: ${{ secrets.DISABLED_UPLOAD_HOSTS }}
+          UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
+          ORIGRID_API_KEY: ${{ secrets.ORIGRID_API_KEY }}
+          HXFILE_API_KEY: ${{ secrets.HXFILE_API_KEY }}
+          FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
+          VOESX_API_KEY: ${{ secrets.VOESX_API_KEY }}
           PROCESSOR_POLL_SECONDS: '20'
           PROCESSOR_MAX_ATTEMPTS: '5'
           PROCESSOR_RETRY_MINUTES: '10'
@@ -185,17 +227,52 @@ jobs:
         run: |
           & .\chaturbate-dvr.exe --processor-mode --no-tunnel
           $code = $LASTEXITCODE
-          Write-Host "processor exited with code $code"
+          echo "PROCESSOR_EXIT_CODE=$code" >> $env:GITHUB_ENV
+          Write-Host ""
+          $col = if ($code -eq 0) { 'Green' } else { 'Yellow' }
+          Write-Host "  Processor exited with code $code" -ForegroundColor $col
           exit 0
 
       # Chain the next session (queues behind this run via the concurrency
       # group) so the node is continuously available; node-watchman is the
       # backstop if this dispatch fails.
-      - name: Dispatch next processor session
+      - name: 'Schedule · next session'
         if: always() && !cancelled()
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh workflow run processor.yml --repo "${{ github.repository }}" --ref main -f triggered_by=self-chain
-          if ($LASTEXITCODE -ne 0) { Write-Host "WARN: self-chain dispatch failed (node-watchman will re-dispatch)" }
+          if ($LASTEXITCODE -ne 0) { Write-Host "WARN: self-chain dispatch failed (node-watchman will re-dispatch)" -ForegroundColor Yellow }
+
+      # ── 5. summary ───────────────────────────────────────────────────────
+      - name: 'Summary · session report'
+        if: always()
+        shell: pwsh
+        env:
+          NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
+          TRIGGERED_BY: ${{ inputs.triggered_by || 'manual' }}
+        run: |
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $start = 0
+          if ($env:START_TIME) { [void][int64]::TryParse($env:START_TIME, [ref]$start) }
+          $dur = if ($start -gt 0) { [math]::Max(0, $now - $start) } else { 0 }
+          $h = [math]::Floor($dur / 3600)
+          $m = [math]::Floor(($dur % 3600) / 60)
+          $s = $dur % 60
+          $code = if ($env:PROCESSOR_EXIT_CODE) { $env:PROCESSOR_EXIT_CODE } else { 'n/a' }
+          $sha = if ($env:GITHUB_SHA) { $env:GITHUB_SHA.Substring(0, 7) } else { 'unknown' }
+          $md = @(
+            '### Processor session summary',
+            '',
+            '| Field | Value |',
+            '|---|---|',
+            ("| Node | ``{0}`` |" -f $env:NODE_ID),
+            ("| Trigger | ``{0}`` |" -f $env:TRIGGERED_BY),
+            ("| Commit | ``{0}`` |" -f $sha),
+            ("| Started (UTC) | {0} |" -f $env:START_UTC),
+            ("| Duration | {0}h {1}m {2}s |" -f $h, $m, $s),
+            ("| Exit code | ``{0}`` |" -f $code)
+          ) -join "`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $md
+          Write-Host "  Session report written to the job summary." -ForegroundColor Cyan
