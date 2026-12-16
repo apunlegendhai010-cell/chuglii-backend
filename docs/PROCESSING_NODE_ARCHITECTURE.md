@@ -282,3 +282,19 @@ Implemented in the processor worker without changing the recorder/queue contract
    validation the job fails instead of uploading a truncated/corrupt video.
 10. **Disk guard** — workers check free space on `PROCESSOR_WORK_DIR` before claiming;
     below `PROCESSOR_MIN_FREE_GB` (default 20 GB) they pause claims and log a warning.
+
+### AsiaStream chunked upload speed + memory fix (log review 2026-12-16)
+
+Node-6 logs showed jobs held open 7–10 minutes by AsiaStream: the forced
+chunked path (files > 90 MB) used `workers = u.chunks`, which defaults to 1
+unless `ASIASTREAM_CHUNKS` is set, so hundreds of 8 MB chunks were sent
+sequentially on one connection; it also pre-loaded every chunk into RAM
+(2.8 GB video = 2.8 GB RAM per upload; 5 workers risked OOM on the 16 GB
+runner). Fixed in `uploader/asiastream.go`:
+- default **4 parallel chunk connections** (`ASIASTREAM_CHUNK_WORKERS`, max 4)
+- chunks are read lazily with `ReadAt` per worker — memory bounded to
+  workers × 8 MB (~32 MB) per upload
+- a failed chunk stops the producer, drains in-flight chunks and triggers the
+  existing direct-upload fallback
+- breaker-skipped image hosts (Catbox 412, Imgbox outage) no longer log as
+  failures for every thumbnail asset.

@@ -391,7 +391,12 @@ func (m *MultiImageUploader) StartAll(filePath string, onHost OnSuccessFunc) *im
 				return j.fn(filePath)
 			})
 			if err != nil {
-				log.Printf("UploadToAll: %s failed for %s: %v", j.name, filepath.Base(filePath), err)
+				// Hosts skipped by their breaker/backoff are expected and
+				// already handled by the fallback chain — don't spam warnings
+				// for every thumbnail asset.
+				if !strings.Contains(err.Error(), "skipped") {
+					log.Printf("UploadToAll: %s failed for %s: %v", j.name, filepath.Base(filePath), err)
+				}
 			}
 			if err == nil && url != "" {
 				if onHost != nil {

@@ -62,9 +62,10 @@ const asiaStreamDirectLimit = 90 << 20
 // 8 MB sent by up to 4 concurrent connections, falling back to the direct
 // POST if any chunk leg fails — the direct path is always the safe default.
 type AsiaStreamUploader struct {
-	keys   *keyRing
-	client *http.Client
-	chunks int
+	keys    *keyRing
+	client  *http.Client
+	chunks  int
+	workers int // parallel 8 MB chunk connections (default 4; max 4)
 }
 
 // NewAsiaStreamUploader creates a new AsiaStream uploader instance.
@@ -77,9 +78,16 @@ func NewAsiaStreamUploader() *AsiaStreamUploader {
 			chunks = n
 		}
 	}
+	workers := 4
+	if v := strings.TrimSpace(os.Getenv("ASIASTREAM_CHUNK_WORKERS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 4 {
+			workers = n
+		}
+	}
 	return &AsiaStreamUploader{
-		keys:   ring,
-		chunks: chunks,
+		keys:    ring,
+		chunks:  chunks,
+		workers: workers,
 		client: &http.Client{
 			Timeout: 120 * time.Minute, // long uploads; mirrors DoodStream
 			Transport: &http.Transport{
@@ -189,7 +197,8 @@ func (u *AsiaStreamUploader) UploadWithProgress(filePath string, progress Progre
 
 // asiaStreamUploadResponse is the direct-upload shape (verified live):
 // {"status":200,"msg":"OK","result":[{"filecode":"vid_7c6fyktu","fn":...,
-//  "status":"200","url":"https://streamasia.live/e/vid_7c6fyktu"}]}
+//
+//	"status":"200","url":"https://streamasia.live/e/vid_7c6fyktu"}]}
 type asiaStreamUploadResponse struct {
 	Status int              `json:"status"`
 	Msg    string           `json:"msg"`
@@ -322,7 +331,24 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 
 	totalChunks := int((total + asiaStreamChunkSize - 1) / asiaStreamChunkSize)
 	videoID := newAsiaStreamVideoID()
-	pinnedNode := ""
+
+	// Read one chunk on demand with ReadAt (safe for concurrent workers) so
+	// only workers × 8 MB are in RAM at any time. Pre-loading every chunk
+	// allocated the whole file in memory (a 2.8 GB video = 2.8 GB RAM per
+	// upload; five workers OOM'd the 16 GB runner).
+	readChunk := func(index int) ([]byte, error) {
+		offset := int64(index) * asiaStreamChunkSize
+		size := asiaStreamChunkSize
+		if offset+size > total {
+			size = total - offset
+		}
+		buf := make([]byte, size)
+		n, rerr := f.ReadAt(buf, offset)
+		if rerr != nil && rerr != io.EOF {
+			return nil, fmt.Errorf("read chunk %d: %w", index, rerr)
+		}
+		return buf[:n], nil
+	}
 
 	// Progress aggregation: sum bytes sent across chunk workers so the UI sees
 	// one coherent progress bar for the whole file.
@@ -338,55 +364,80 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 		}
 	}
 
-	type chunkJob struct {
-		index int
-		data  []byte
-	}
-	jobs := make(chan chunkJob, totalChunks)
-	for i := 0; i < totalChunks; i++ {
-		buf := make([]byte, asiaStreamChunkSize)
-		n, rerr := io.ReadFull(f, buf)
-		if rerr != nil && rerr != io.ErrUnexpectedEOF {
-			return "", fmt.Errorf("read chunk %d: %w", i, rerr)
-		}
-		jobs <- chunkJob{index: i, data: buf[:n]}
-	}
-	close(jobs)
-
 	// Chunks are stored per upload node (eu2/nl1/...): an unpinned upload
 	// spreads chunks across nodes and /upload-finalize then reports
 	// "Missing chunks: found N/M" because it only sees one node's store
 	// (verified live 2026-12-16). Send chunk 0 alone first to learn the node
 	// from X-Asia-Upload-Node, then pin every remaining chunk and the
 	// finalize call to that node via X-Preferred-Worker.
-	first := <-jobs
-	node, err := u.sendChunk(key, videoID, first.index, totalChunks, first.data, perChunk, "")
+	firstData, err := readChunk(0)
 	if err != nil {
 		return "", fmt.Errorf("chunked upload failed: %w", err)
 	}
-	pinnedNode = node
+	pinnedNode, err := u.sendChunk(key, videoID, 0, totalChunks, firstData, perChunk, "")
+	if err != nil {
+		return "", fmt.Errorf("chunked upload failed: %w", err)
+	}
+	firstData = nil
 
+	// Parallel chunk connections: the default used to be u.chunks (=1 unless
+	// ASIASTREAM_CHUNKS was set) even on the forced chunked path, so a 2.8 GB
+	// upload ran hundreds of 8 MB chunks sequentially for 7-10 minutes and
+	// held the whole job open (observed live on node-6). Use u.workers
+	// (default 4, cap 4) now. If any chunk fails, stop the producer, wait for
+	// in-flight chunks, and fall back to the direct upload in the caller.
+	workers := u.workers
+	if workers <= 0 {
+		workers = u.chunks
+	}
+	if workers <= 1 {
+		workers = 4
+	}
+	if workers > 4 {
+		workers = 4
+	}
+
+	jobs := make(chan int)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
 	var firstErr error
 	var errMu sync.Mutex
-	workers := u.chunks
-	if workers > 4 {
-		workers = 4 // modest parallelism: measured WAF sensitivity to bursts
+	fail := func(e error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		errMu.Unlock()
+		stopOnce.Do(func() { close(stop) })
 	}
+
+	go func() {
+		defer close(jobs)
+		for i := 1; i < totalChunks; i++ {
+			select {
+			case jobs <- i:
+			case <-stop:
+				return
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for job := range jobs {
-				_, err := u.sendChunk(key, videoID, job.index, totalChunks, job.data, perChunk, pinnedNode)
-				if err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
+			for idx := range jobs {
+				data, rerr := readChunk(idx)
+				if rerr != nil {
+					fail(rerr)
 					return
 				}
+				if _, serr := u.sendChunk(key, videoID, idx, totalChunks, data, perChunk, pinnedNode); serr != nil {
+					fail(serr)
+					return
+				}
+				data = nil
 			}
 		}()
 	}
