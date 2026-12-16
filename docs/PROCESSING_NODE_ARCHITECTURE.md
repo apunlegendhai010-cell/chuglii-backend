@@ -179,3 +179,13 @@ VikingFile, Streamain, AsiaStream.
   + `MINI_ENV` secrets on all 6 node repos, and the central Supabase
   `upload_host_keys` store (`voesx=[{key}]`).
   `DISABLED_UPLOAD_HOSTS` is now `AnonMP4,FileDitch` (only hosts that are truly dead).
+
+### Uploadg partial-download fix (2026-12-16, run 49750782412)
+
+- Node-6's first real end-to-end recording succeeded (`shannelpink__2026-12-16_07-40-04.mp4`
+  → done, embed + thumbnails saved), but other jobs failed with variable hash mismatches.
+- Cause: Uploadg's CDN sometimes answers `206 Partial Content` (or a short body);
+  `downloadUploadg` accepted any 206 and copied whatever arrived, producing a silently
+  truncated master. It now downloads with `Range: bytes=<written>-`, validates
+  `Content-Range`/`Content-Length`, resumes until the full byte count is on disk, and
+  hash-mismatch errors include the downloaded size.

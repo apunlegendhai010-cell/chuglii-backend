@@ -114,7 +114,7 @@ func verifyDownloadedFile(path, expectedHash string) error {
 	}
 	full := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(full, expectedHash) {
-		return fmt.Errorf("hash mismatch: got %s want %s", full[:16], expectedHash[:minInt(16, len(expectedHash))])
+		return fmt.Errorf("hash mismatch (size %d): got %s want %s", st.Size(), full[:16], expectedHash[:minInt(16, len(expectedHash))])
 	}
 	return nil
 }
@@ -338,29 +338,123 @@ func downloadUploadg(ctx context.Context, shareURL, dest string) error {
 		time.Sleep(time.Duration(ticket.WaitSeconds+1) * time.Second)
 	}
 
-	// 7. download (the API redirects to the CDN; keep cookies + Bearer)
-	nonce := fmt.Sprintf("%d-%.8x", time.Now().UnixMilli(), time.Now().UnixNano()&0xffffffff)
-	dlURL := fmt.Sprintf("%s/file-entries/download/%s?download_ticket=%s&_download_nonce=%s",
-		c.base, url.PathEscape(entryHash), url.QueryEscape(ticket.Ticket), nonce)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	// 7. download (the API redirects to the CDN; keep cookies + Bearer).
+	// The CDN sometimes answers 206 Partial Content with only part of the file
+	// (or a short body), which previously passed io.Copy as "complete" and
+	// produced a silently truncated master (hash mismatch — observed live on
+	// node-6). Download with Range requests, require Content-Range/Content-
+	// Length completeness, and resume from the bytes already written until the
+	// whole file is on disk.
+	dlClient := &http.Client{Jar: jar, Timeout: 0}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(dest)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", browserUA)
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Referer", "https://uploadg.com/drive/s/"+c.hash)
-	dlClient := &http.Client{Jar: jar, Timeout: 0}
-	resp2, err := dlClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("uploadg download: %w", err)
+	defer f.Close()
+
+	var written int64
+	total := int64(-1)
+	dlURLBase := fmt.Sprintf("%s/file-entries/download/%s?download_ticket=%s",
+		c.base, url.PathEscape(entryHash), url.QueryEscape(ticket.Ticket))
+
+	for attempt := 0; attempt < 500; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		nonce := fmt.Sprintf("%d-%.8x", time.Now().UnixMilli(), time.Now().UnixNano()&0xffffffff)
+		dlURL := dlURLBase + "&_download_nonce=" + nonce
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("User-Agent", browserUA)
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		req.Header.Set("Referer", "https://uploadg.com/drive/s/"+c.hash)
+		if written > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", written))
+		}
+		resp2, err := dlClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("uploadg download: %w", err)
+		}
+		if resp2.StatusCode == http.StatusRequestedRangeNotSatisfiable && total > 0 && written == total {
+			resp2.Body.Close()
+			break
+		}
+		if resp2.StatusCode != 200 && resp2.StatusCode != 206 {
+			b, _ := io.ReadAll(io.LimitReader(resp2.Body, 4096))
+			resp2.Body.Close()
+			return fmt.Errorf("uploadg download HTTP %d: %s", resp2.StatusCode, snippet(b))
+		}
+		// Resolve the expected total from Content-Range (206) or Content-Length (200).
+		if resp2.StatusCode == 206 {
+			if cr := resp2.Header.Get("Content-Range"); cr != "" {
+				// bytes start-end/total
+				var rs, re, rt int64
+				if _, perr := fmt.Sscanf(cr, "bytes %d-%d/%d", &rs, &re, &rt); perr == nil && rt > 0 {
+					if rs != written {
+						resp2.Body.Close()
+						return fmt.Errorf("uploadg range mismatch: server started at %d, wrote %d", rs, written)
+					}
+					total = rt
+				}
+			}
+		} else if total < 0 {
+			if cl := resp2.Header.Get("Content-Length"); cl != "" {
+				if n, perr := strconv.ParseInt(cl, 10, 64); perr == nil && n > 0 {
+					total = written + n
+				}
+			}
+		}
+		if resp2.StatusCode == 200 && written > 0 {
+			// Server ignored Range: restart the body from zero.
+			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+				resp2.Body.Close()
+				return serr
+			}
+			if terr := f.Truncate(0); terr != nil {
+				resp2.Body.Close()
+				return terr
+			}
+			written = 0
+			total = -1
+			if cl := resp2.Header.Get("Content-Length"); cl != "" {
+				if n, perr := strconv.ParseInt(cl, 10, 64); perr == nil && n > 0 {
+					total = n
+				}
+			}
+		}
+		n, copyErr := io.Copy(f, resp2.Body)
+		resp2.Body.Close()
+		written += n
+		if copyErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("uploadg download stream: %w", copyErr)
+		}
+		if total > 0 {
+			if written >= total {
+				break
+			}
+			if n == 0 {
+				return fmt.Errorf("uploadg download stalled at %d/%d bytes", written, total)
+			}
+			continue // request the remaining bytes with Range
+		}
+		// No length metadata at all: a single 200 body is the best we can do.
+		if resp2.StatusCode == 200 {
+			break
+		}
+		return fmt.Errorf("uploadg download: 206 response without a total size")
 	}
-	defer resp2.Body.Close()
-	if resp2.StatusCode != 200 && resp2.StatusCode != 206 {
-		b, _ := io.ReadAll(io.LimitReader(resp2.Body, 4096))
-		return fmt.Errorf("uploadg download HTTP %d: %s", resp2.StatusCode, snippet(b))
+	if total > 0 && written != total {
+		return fmt.Errorf("uploadg download incomplete: wrote %d of %d bytes", written, total)
 	}
-	return writeStreamToFile(resp2.Body, dest)
+	return f.Close()
 }
 
 // streamToFile downloads url into dest with optional extra headers.
