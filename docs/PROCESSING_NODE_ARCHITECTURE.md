@@ -298,3 +298,16 @@ runner). Fixed in `uploader/asiastream.go`:
   existing direct-upload fallback
 - breaker-skipped image hosts (Catbox 412, Imgbox outage) no longer log as
   failures for every thumbnail asset.
+
+### AsiaStream chunk fallback hang fix (log review 2026-12-16, run e004ea9)
+
+- A chunk hiccup on a >90 MB file used to fall back to `uploadDirect`, which
+  streams the entire multi-GB body to Cloudflare (which rejects >100 MB) —
+  observed as `queenafina` stuck 10+ minutes in upload with no host result.
+  Files above `asiaStreamDirectLimit` now retry the chunked path instead of
+  falling back to direct; only files small enough for the direct path use it.
+- Per-chunk requests now have a 3-minute context timeout (finalize 5 minutes)
+  instead of the 120-minute client timeout.
+- Default chunk workers 3 (env `ASIASTREAM_CHUNK_WORKERS` up to 4) and a
+  global AsiaStream semaphore of 5 concurrent uploads to avoid WAF-triggering
+  connection bursts from 5 worker slots.

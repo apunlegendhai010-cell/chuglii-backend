@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -78,7 +79,7 @@ func NewAsiaStreamUploader() *AsiaStreamUploader {
 			chunks = n
 		}
 	}
-	workers := 4
+	workers := 3
 	if v := strings.TrimSpace(os.Getenv("ASIASTREAM_CHUNK_WORKERS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 4 {
 			workers = n
@@ -157,9 +158,14 @@ func (u *AsiaStreamUploader) UploadWithProgress(filePath string, progress Progre
 		if useChunked {
 			link, err = u.uploadChunked(filePath, u.keys.current(), wrapped)
 			if err != nil {
-				// Chunked path failed (WAF, rate limit, missing chunk) —
-				// fall back to the verified direct POST for this attempt.
-				link, err = u.uploadDirect(filePath, u.keys.current(), wrapped)
+				// Never fall back to the direct POST for files above the 90 MB
+				// Cloudflare cap: that streams the whole multi-GB body only to
+				// get 413 (observed live: queenafina hung 10+ min in fallback
+				// direct upload after a chunk hiccup). Let the outer retry loop
+				// retry the chunked path instead.
+				if fi, serr := os.Stat(filePath); serr != nil || fi.Size() <= asiaStreamDirectLimit {
+					link, err = u.uploadDirect(filePath, u.keys.current(), wrapped)
+				}
 			}
 		} else {
 			link, err = u.uploadDirect(filePath, u.keys.current(), wrapped)
@@ -391,7 +397,7 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 		workers = u.chunks
 	}
 	if workers <= 1 {
-		workers = 4
+		workers = 3
 	}
 	if workers > 4 {
 		workers = 4
@@ -469,7 +475,9 @@ func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks i
 		return "", fmt.Errorf("multipart buffer: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", asiaStreamAPIBase+"/transcode/upload-chunk", body)
+	reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, "POST", asiaStreamAPIBase+"/transcode/upload-chunk", body)
 	if err != nil {
 		return "", fmt.Errorf("create request: %w", err)
 	}
@@ -527,7 +535,9 @@ func (u *AsiaStreamUploader) finalizeChunked(key, videoID string, totalChunks in
 		return "", fmt.Errorf("marshal finalize: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", asiaStreamAPIBase+"/transcode/upload-finalize", bytes.NewReader(payload))
+	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, "POST", asiaStreamAPIBase+"/transcode/upload-finalize", bytes.NewReader(payload))
 	if err != nil {
 		return "", fmt.Errorf("create request: %w", err)
 	}
