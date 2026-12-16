@@ -159,6 +159,8 @@ func permanentProcessingError(msg string) bool {
 		"no successful master-archive link",
 		"no machine-downloadable master link",
 		"file entry not found",
+		"not machine-downloadable",
+		"requires recaptcha",
 		"unrecoverable",
 	} {
 		if strings.Contains(m, needle) {
