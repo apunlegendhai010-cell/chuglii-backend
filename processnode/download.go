@@ -40,7 +40,7 @@ var downloadMasterURLs = []string{"Origrid", "Uploadg"}
 // DownloadMaster downloads a recording from one of its master-archive links
 // into dest (a file path). When expectedHash is non-empty the downloaded
 // bytes are sha256-checked against it (the journal's file hash).
-func DownloadMaster(ctx context.Context, links map[string]string, dest, expectedHash string, logf func(string, ...any)) error {
+func DownloadMaster(ctx context.Context, links map[string]string, dest, filename, expectedHash string, logf func(string, ...any)) error {
 	var errs []string
 	tried := false
 	for _, host := range downloadMasterURLs {
@@ -57,7 +57,7 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, expected
 		case "Origrid":
 			err = downloadOrigrid(ctx, link, part)
 		case "Uploadg":
-			err = downloadUploadg(ctx, link, part)
+			err = downloadUploadg(ctx, link, filename, part)
 		}
 		if err == nil {
 			err = verifyDownloadedFile(part, expectedHash)
@@ -222,7 +222,47 @@ func (c *uploadgClient) do(method, rawPath string, body io.Reader, headers map[s
 // time keeps each ticket bound to its own file.
 var uploadgDownloadMu sync.Mutex
 
-func downloadUploadg(ctx context.Context, shareURL, dest string) error {
+// findEntryHash locates the Drive entry hash for a recording filename. The
+// list API has no working name/hash filter, so page through entries and match
+// the exact stored name.
+func (c *uploadgClient) findEntryHash(filename string, auth map[string]string) (string, error) {
+	type entry struct {
+		Hash string `json:"hash"`
+		Name string `json:"name"`
+	}
+	for page := 1; page <= 25; page++ {
+		path := fmt.Sprintf("%s/file-entries?per_page=100&page=%d", c.base, page)
+		resp, body, err := c.do(http.MethodGet, path, nil, auth)
+		if err != nil {
+			return "", fmt.Errorf("uploadg list entries: %w", err)
+		}
+		if resp.StatusCode != 200 {
+			return "", fmt.Errorf("uploadg list entries HTTP %d: %s", resp.StatusCode, snippet(body))
+		}
+		var out struct {
+			Pagination struct {
+				Data []entry `json:"data"`
+			} `json:"pagination"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return "", fmt.Errorf("uploadg list entries decode: %w", err)
+		}
+		if len(out.Pagination.Data) == 0 {
+			break
+		}
+		for _, e := range out.Pagination.Data {
+			if e.Hash != "" && (filename == "" || e.Name == filename) {
+				return e.Hash, nil
+			}
+		}
+		if len(out.Pagination.Data) < 100 {
+			break // last page
+		}
+	}
+	return "", fmt.Errorf("uploadg file entry not found for %q", filename)
+}
+
+func downloadUploadg(ctx context.Context, shareURL, filename, dest string) error {
 	uploadgDownloadMu.Lock()
 	defer uploadgDownloadMu.Unlock()
 
@@ -328,22 +368,15 @@ func downloadUploadg(ctx context.Context, shareURL, dest string) error {
 		return fmt.Errorf("uploadg ticket missing in response: %s", snippet(body))
 	}
 
-	// 6. entry hash (the download endpoint keys on the file entry hash)
-	resp, body, err = c.do(http.MethodGet, c.base+"/file-entries?hash="+url.QueryEscape(c.hash), nil, auth)
+	// 6. entry hash (the download endpoint keys on the file entry hash).
+	// /file-entries ignores the ?hash= filter and returns the account's entries
+	// newest-first (verified live 2026-12-16), so taking data[0] downloaded a
+	// DIFFERENT, newer recording whenever several nodes were uploading. Match
+	// the entry by the recording filename instead (all pages).
+	entryHash, err := c.findEntryHash(filename, auth)
 	if err != nil {
-		return fmt.Errorf("uploadg file entry: %w", err)
+		return err
 	}
-	var entries struct {
-		Pagination struct {
-			Data []struct {
-				Hash string `json:"hash"`
-			} `json:"data"`
-		} `json:"pagination"`
-	}
-	if err := json.Unmarshal(body, &entries); err != nil || len(entries.Pagination.Data) == 0 || entries.Pagination.Data[0].Hash == "" {
-		return fmt.Errorf("uploadg file entry hash not found (HTTP %d): %s", resp.StatusCode, snippet(body))
-	}
-	entryHash := entries.Pagination.Data[0].Hash
 
 	// The share gate enforces a short wait between ticket and download.
 	if ticket.WaitSeconds > 0 && ticket.WaitSeconds < 60 {

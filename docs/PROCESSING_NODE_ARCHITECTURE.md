@@ -189,3 +189,13 @@ VikingFile, Streamain, AsiaStream.
   truncated master. It now downloads with `Range: bytes=<written>-`, validates
   `Content-Range`/`Content-Length`, resumes until the full byte count is on disk, and
   hash-mismatch errors include the downloaded size.
+
+### Uploadg entry lookup fix (2026-12-16, run 49753988300)
+
+- Root cause of the remaining hash mismatches: `GET /api/v1/file-entries?hash=<shareHash>`
+  silently ignores the `hash` filter and returns the account's entries newest-first.
+  The downloader took `data[0]`, so while 5 nodes were uploading concurrently it
+  downloaded a different, newer recording (sizes matched other jobs exactly).
+- Now pages through `/file-entries?per_page=100&page=N` and selects the entry whose
+  `name` equals the recording filename (exact match), erroring if not found. The
+  account-scoped ticket race is also mitigated by serializing Uploadg downloads.

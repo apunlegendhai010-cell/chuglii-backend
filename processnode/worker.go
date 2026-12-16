@@ -260,7 +260,7 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 
 	// ── 3. download the master copy ─────────────────────────────────────
 	fileHash := job.FileHash
-	if err := DownloadMaster(ctx, links, rawPath, fileHash, logf); err != nil {
+	if err := DownloadMaster(ctx, links, rawPath, filename, fileHash, logf); err != nil {
 		return fmt.Errorf("download master: %w", err)
 	}
 
