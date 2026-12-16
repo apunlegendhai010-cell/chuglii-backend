@@ -358,3 +358,18 @@ func TestOrigridRetiredFromActiveMasters(t *testing.T) {
 		}
 	}
 }
+
+func TestMastersUploadToRejectsEmptySuccessLink(t *testing.T) {
+	m := NewMastersUploader()
+	m.AvailableMasters() // initialise once
+	m.available = map[string]uploaderFunc{
+		"Hxfile": func(string, ProgressFunc) (string, error) { return "", nil },
+	}
+	res := m.UploadTo("dummy.mp4", []string{"Hxfile"})
+	if len(res) != 1 || res[0].Error == nil {
+		t.Fatalf("empty link success must become an error, got %+v", res)
+	}
+	if !strings.Contains(res[0].Error.Error(), "empty link") {
+		t.Fatalf("unexpected error: %v", res[0].Error)
+	}
+}

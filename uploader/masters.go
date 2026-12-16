@@ -3,6 +3,7 @@ package uploader
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 )
 
@@ -142,6 +143,13 @@ func (m *MastersUploader) UploadTo(filePath string, hosts []string) []UploadResu
 				}
 			}
 			link, err := fn(filePath, nil)
+			if err == nil && strings.TrimSpace(link) == "" {
+				// A success with no share URL must never reach the journal:
+				// it created "Uploadg success" rows with an empty link that
+				// left recordings un-downloadable for the processor (observed
+				// 2026-12-16: bunnyclide/delorathecookie stuck on Hxfile only).
+				err = fmt.Errorf("%s: upload reported success but returned an empty link", host)
+			}
 			results[i] = UploadResult{Host: host, DownloadLink: link, Error: err}
 		}(i, host, fn)
 	}

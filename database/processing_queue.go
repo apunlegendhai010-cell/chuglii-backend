@@ -245,12 +245,18 @@ func (c *Client) CompleteProcessingJob(id string) error {
 // FailProcessingJob records a failed attempt. attempts was already incremented
 // at claim time; the caller decides the retry policy (attempts >= max → dead).
 func (c *Client) FailProcessingJob(id, errMsg string) error {
-	return c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(id)),
-		map[string]interface{}{
-			"status":     "failed",
-			"error":      errMsg,
-			"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
-		})
+	body := map[string]interface{}{
+		"status":     "failed",
+		"error":      errMsg,
+		"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if permanentProcessingError(errMsg) {
+		// Terminal: don't burn 4 more retries (10 min apart each) and don't
+		// let ClaimNextProcessingJob pick it again. Re-open manually after
+		// fixing the master link.
+		body["attempts"] = 999
+	}
+	return c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(id)), body)
 }
 
 // patchSilently runs a best-effort PATCH whose failure must not break the
