@@ -41,7 +41,7 @@ const flag = (name, dflt) => {
 };
 const SECTIONS = (flag('sections', 'supabase,actions,uploads,masters,keeper') || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
-const ORG = flag('org', process.env.FLEET_ORG || 'iamoxyg3nnn-cloud');
+const ORG = flag('org', process.env.FLEET_ORG || 'apunlegendhai010-cell');
 const SINCE = flag('since', new Date(Date.now() - 48 * 3600e3).toISOString());
 const OUT_PREFIX = flag('out', 'fleet-sweep');
 const exec = promisify(execFile);

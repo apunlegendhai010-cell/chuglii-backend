@@ -6,7 +6,7 @@
  * has been inactive/dead longer than its grace period.
  *
  * One worker, two tokens:
- *   - account A: GITHUB_TOKEN      + GITHUB_OWNER   (default iamoxyg3nnn-cloud)
+ *   - account A: GITHUB_TOKEN      + GITHUB_OWNER   (set in wrangler.toml [vars])
  *   - account B: GITHUB_TOKEN_B    + GITHUB_OWNER_B (default lawdamariiiiii-debug)
  *
  * Node repos are discovered automatically from each account's PUBLIC repos:
