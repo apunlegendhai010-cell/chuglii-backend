@@ -18,21 +18,22 @@ var ConfigMu sync.RWMutex
 var StartTime = time.Now()
 
 type persistedSettings struct {
-	Cookies         string `json:"cookies"`
-	SessionID       string `json:"sessionid,omitempty"`
-	Csrftoken       string `json:"csrftoken,omitempty"`
-	CfClearance     string `json:"cf_clearance,omitempty"`
-	UserAgent       string `json:"user_agent"`
-	VoeSXAPIKey     string `json:"voesx_api_key,omitempty"`
-	StreamtapeLogin string `json:"streamtape_login,omitempty"`
-	StreamtapeKey   string `json:"streamtape_key,omitempty"`
-	MixdropEmail    string `json:"mixdrop_email,omitempty"`
-	MixdropToken    string `json:"mixdrop_token,omitempty"`
-	LuluStreamKey   string `json:"lulustream_key,omitempty"`
-	DoodStreamKey   string `json:"doodstream_key,omitempty"`
-	Upload18Key     string `json:"upload18_key,omitempty"`
-	DroploadKey     string `json:"dropload_key,omitempty"`
-	FileHostKey     string `json:"filehost_key,omitempty"`
+	Cookies           string `json:"cookies"`
+	SessionID         string `json:"sessionid,omitempty"`
+	Csrftoken         string `json:"csrftoken,omitempty"`
+	CfClearance       string `json:"cf_clearance,omitempty"`
+	UserAgent         string `json:"user_agent"`
+	VoeSXAPIKey       string `json:"voesx_api_key,omitempty"`
+	StreamtapeLogin   string `json:"streamtape_login,omitempty"`
+	StreamtapeKey     string `json:"streamtape_key,omitempty"`
+	MixdropEmail      string `json:"mixdrop_email,omitempty"`
+	MixdropToken      string `json:"mixdrop_token,omitempty"`
+	LuluStreamKey     string `json:"lulustream_key,omitempty"`
+	DoodStreamKey     string `json:"doodstream_key,omitempty"`
+	Upload18Key       string `json:"upload18_key,omitempty"`
+	DroploadKey       string `json:"dropload_key,omitempty"`
+	FileHostKey       string `json:"filehost_key,omitempty"`
+	SaveFilesKey      string `json:"savefiles_key,omitempty"`
 	StripchatPDKey    string `json:"stripchat_pdkey,omitempty"`
 	AffiliateWM       string `json:"affiliate_wm,omitempty"`
 	DiscordWebhookURL string `json:"discord_webhook_url,omitempty"`
@@ -57,16 +58,17 @@ func SaveSettings() error {
 		UserAgent:   Config.UserAgent,
 	}
 	creds := persistedSettings{
-		VoeSXAPIKey:     validPersistedValue(Config.VoeSXAPIKey),
-		StreamtapeLogin: validPersistedValue(Config.StreamtapeLogin),
-		StreamtapeKey:   validPersistedValue(Config.StreamtapeKey),
-		MixdropEmail:    validPersistedValue(Config.MixdropEmail),
-		MixdropToken:    validPersistedValue(Config.MixdropToken),
-		LuluStreamKey:   validPersistedValue(Config.LuluStreamKey),
-		DoodStreamKey:   validPersistedValue(Config.DoodStreamKey),
-		Upload18Key:     validPersistedValue(Config.Upload18Key),
-		DroploadKey:     validPersistedValue(Config.DroploadKey),
-		FileHostKey:     validPersistedValue(Config.FileHostKey),
+		VoeSXAPIKey:       validPersistedValue(Config.VoeSXAPIKey),
+		StreamtapeLogin:   validPersistedValue(Config.StreamtapeLogin),
+		StreamtapeKey:     validPersistedValue(Config.StreamtapeKey),
+		MixdropEmail:      validPersistedValue(Config.MixdropEmail),
+		MixdropToken:      validPersistedValue(Config.MixdropToken),
+		LuluStreamKey:     validPersistedValue(Config.LuluStreamKey),
+		DoodStreamKey:     validPersistedValue(Config.DoodStreamKey),
+		Upload18Key:       validPersistedValue(Config.Upload18Key),
+		DroploadKey:       validPersistedValue(Config.DroploadKey),
+		FileHostKey:       validPersistedValue(Config.FileHostKey),
+		SaveFilesKey:      validPersistedValue(Config.SaveFilesKey),
 		StripchatPDKey:    validPersistedValue(Config.StripchatPDKey),
 		AffiliateWM:       validPersistedValue(Config.AffiliateWM),
 		DiscordWebhookURL: validPersistedValue(Config.DiscordWebhookURL),
@@ -120,6 +122,7 @@ func LoadSettings() error {
 		Config.Upload18Key = applyUploadCredential(Config.Upload18Key, s.Upload18Key, "upload18_key")
 		Config.DroploadKey = applyUploadCredential(Config.DroploadKey, s.DroploadKey, "dropload_key")
 		Config.FileHostKey = applyUploadCredential(Config.FileHostKey, s.FileHostKey, "filehost_key")
+		Config.SaveFilesKey = applyUploadCredential(Config.SaveFilesKey, s.SaveFilesKey, "savefiles_key")
 		if v := validPersistedValue(s.StripchatPDKey); v != "" {
 			Config.StripchatPDKey = v
 		}
@@ -164,6 +167,7 @@ func LoadSettings() error {
 		s.Upload18Key = ""
 		s.DroploadKey = ""
 		s.FileHostKey = ""
+		s.SaveFilesKey = ""
 		s.StripchatPDKey = ""
 		s.AffiliateWM = ""
 		s.DiscordWebhookURL = ""

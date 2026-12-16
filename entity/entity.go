@@ -241,6 +241,7 @@ type Config struct {
 	Upload18Key       string
 	DroploadKey       string
 	FileHostKey       string
+	SaveFilesKey      string
 	CatboxProxyURL    string
 	StreamainProxyURL string
 

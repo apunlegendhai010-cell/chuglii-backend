@@ -134,6 +134,7 @@ func (ch *Channel) uploadFile(filePath string, thumbURL, spriteURL, previewURL s
 		cfg.Upload18Key,
 		cfg.DroploadKey,
 		cfg.FileHostKey,
+		cfg.SaveFilesKey,
 		ch, // Channel implements uploader.Logger
 	)
 

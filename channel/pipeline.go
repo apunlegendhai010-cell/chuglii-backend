@@ -414,6 +414,7 @@ func (p *Pipeline) stageUploadVideos(ch *Channel) error {
 		cfg.Upload18Key,
 		cfg.DroploadKey,
 		cfg.FileHostKey,
+		cfg.SaveFilesKey,
 		ch,
 	)
 

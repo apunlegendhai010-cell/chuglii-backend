@@ -508,6 +508,7 @@ func New(c *cli.Context) (*entity.Config, error) {
 		Upload18Key:             c.String("upload18-key"),
 		DroploadKey:             c.String("dropload-key"),
 		FileHostKey:             c.String("filehost-key"),
+		SaveFilesKey:            c.String("savefiles-key"),
 		DisabledUploadHosts:     splitCommaList(c.String("disabled-upload-hosts")),
 		AnonMP4ViewBase:         strings.TrimSpace(c.String("anonmp4-view-base")),
 		CatboxProxyURL:          c.String("catbox-proxy-url"),

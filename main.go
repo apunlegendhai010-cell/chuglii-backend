@@ -451,6 +451,12 @@ func main() {
 				Value:   "",
 			},
 			&cli.StringFlag{
+				Name:    "savefiles-key",
+				Usage:   "API key for SaveFiles uploads (comma-separated for rotation)",
+				EnvVars: []string{"SAVEFILES_API_KEY"},
+				Value:   "",
+			},
+			&cli.StringFlag{
 				Name:    "disabled-upload-hosts",
 				Usage:   "Comma-separated upload hosts to never attempt this run (e.g. \"AnonMP4\")",
 				EnvVars: []string{"DISABLED_UPLOAD_HOSTS"},

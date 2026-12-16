@@ -728,6 +728,7 @@ func uploadToPlaybackHosts(filename, filePath, fileHash string, fileSize int64, 
 		sc.Upload18Key,
 		sc.DroploadKey,
 		sc.FileHostKey,
+		sc.SaveFilesKey,
 		&uploadLogAdapter{cfg.Logger},
 	)
 

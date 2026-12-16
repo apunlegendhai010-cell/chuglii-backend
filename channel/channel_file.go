@@ -1626,6 +1626,7 @@ func configuredUploadHosts() []string {
 		cfg.Upload18Key,
 		cfg.DroploadKey,
 		cfg.FileHostKey,
+		cfg.SaveFilesKey,
 		nil,
 	)
 	return upl.AvailableHosts()
