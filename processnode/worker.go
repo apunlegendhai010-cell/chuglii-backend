@@ -203,7 +203,13 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	}
 
 	// ── 4. ffmpeg process (faststart MP4 remux) ─────────────────────────
-	processedPath := filepath.Join(workDir, "proc_"+ensureMP4Name(filename))
+	// Output keeps the recording's own filename (in its own subdir) so the
+	// generated thumbnail/sprite/preview asset names match the recording.
+	procDir := filepath.Join(workDir, "processed")
+	if err := os.MkdirAll(procDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir processed: %w", err)
+	}
+	processedPath := filepath.Join(procDir, ensureMP4Name(filename))
 	if err := ffmpegProcess(ctx, rawPath, processedPath, warnf); err != nil {
 		// Non-fatal: fall back to the original master file.
 		warnf("processing: ffmpeg remux failed for %s: %v — using the original file", filename, err)
