@@ -37,7 +37,7 @@ jobs:
     env:
       MINI_ENV: ${{ secrets.MINI_ENV }}
       PROCESSOR_MODE: 'true'
-  REFRESH_COOKIES: 'false'
+      REFRESH_COOKIES: 'false'
       NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
       PROCESSOR_WORK_DIR: 'D:/videos'
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
