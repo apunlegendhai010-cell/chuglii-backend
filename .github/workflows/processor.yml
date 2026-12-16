@@ -72,6 +72,18 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          $ff = "C:\ProgramData\chocolateyinfmpeg.exe"
+          if (-not (Test-Path $ff)) {
+            choco install ffmpeg -y --no-progress
+          }
+          if (Test-Path "C:\ProgramData\chocolateyin") {
+            echo "C:\ProgramData\chocolateyin" >> $env:GITHUB_PATH
+          }
+          & $ff -version | Select-Object -First 1
+
       - name: Build processor binary
         shell: pwsh
         run: |
