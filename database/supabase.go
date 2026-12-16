@@ -2149,6 +2149,7 @@ type Node struct {
 	CurrentLoad     int        `json:"current_load"`
 	LastHeartbeat   string     `json:"last_heartbeat,omitempty"`
 	WebURL          string     `json:"web_url"`
+	Role            string     `json:"role,omitempty"`
 	SessionDeadline *time.Time `json:"session_deadline,omitempty"`
 	CreatedAt       string     `json:"created_at,omitempty"`
 	UpdatedAt       string     `json:"updated_at,omitempty"`

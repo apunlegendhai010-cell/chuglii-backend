@@ -1297,120 +1297,40 @@ func (pq *PipelineQueue) processPipeline(p *Pipeline) {
 		}
 	}()
 
-	// ── Stage: Thumbnail + Video Upload (parallel) ───────────────────────
+	// ── Stage: Master-archive upload (recording node) ────────────────────
+	// Recording nodes archive the finished file to the master hosts only
+	// and hand it off to the dedicated processing node; no thumbnails and
+	// no playback-host fan-out happen here anymore.
 	if p.CurrentStage == StageThumbnailUpload {
-		ch.Info("pipeline: stage thumbnail_upload for %s", filename)
-		ch.SetUploadProgress(filename, "generating thumbnails and uploading to hosts", 5, 0, 0, 0, 0, "", nil)
+		ch.Info("pipeline: stage master_archive_upload for %s", filename)
+		ch.SetUploadProgress(filename, "uploading to master archive hosts", 5, 0, 0, 0, 0, "", nil)
 
-		var thumbErr error
-		var uploadErr error
-		thumbDone := make(chan error, 1)
 		uploadDone := make(chan error, 1)
-
-		// Start thumbnail generation + Pixhost upload in background. The result
-		// is ALWAYS delivered on thumbDone (deferred after recover) so a panic
-		// can never leave the stage waiting on a channel that never fires.
 		go func() {
 			var err error
 			defer func() {
 				if r := recover(); r != nil {
-					ch.Error("pipeline: thumbnail panicked for %s: %v", filename, r)
-					err = fmt.Errorf("thumbnail panic: %v", r)
-				}
-				thumbDone <- err
-			}()
-			err = p.stageThumbnail(ch)
-		}()
-
-		// Start video upload in background.
-		//
-		// UploadSem is NOT acquired here: stageUploadVideos runs its upload
-		// inside DoWithRetry(..., WithUploadSem()), and the retry manager
-		// worker acquires UploadSem right before executing the job.  An outer
-		// acquire here would hold a slot for the entire wait on the retry
-		// result channel while the worker waits for a DIFFERENT slot — with
-		// enough concurrent pipelines the semaphore saturates, every pipeline
-		// waits on its own held slot, the workers starve, and the whole node
-		// deadlocks at the thumbnail_upload stage (seen in production: all
-		// pipeline states frozen at thumbnail_upload with updated==created).
-		go func() {
-			var err error
-			defer func() {
-				if r := recover(); r != nil {
-					ch.Error("pipeline: upload goroutine panicked for %s: %v", filename, r)
-					err = fmt.Errorf("upload panic: %v", r)
+					ch.Error("pipeline: master upload goroutine panicked for %s: %v", filename, r)
+					err = fmt.Errorf("master upload panic: %v", r)
 				}
 				uploadDone <- err
 			}()
-			err = p.stageUploadVideos(ch)
+			err = p.stageUploadMasters(ch)
 		}()
 
-		// Await the video upload FIRST and with a hard cap: abandoning an
-		// in-flight upload could let a later stage delete a file that is
-		// still being pushed to hosts. The upload is bounded anyway (retry
-		// workers with attempt caps and per-host HTTP client timeouts), and
-		// pipelineUploadTimeout guarantees a wedged upload goroutine (semaphore
-		// starvation, deadlocked host) cannot freeze this stage forever the
-		// way the node-13 production wedge did.
+		var uploadErr error
 		select {
 		case uploadErr = <-uploadDone:
 		case <-time.After(pipelineUploadTimeout):
-			ch.Error("pipeline: upload stage for %s exceeded %s — failing for retry (journal preserves completed hosts)", filename, pipelineUploadTimeout)
-			uploadErr = fmt.Errorf("upload stage timed out after %s", pipelineUploadTimeout)
+			ch.Error("pipeline: master upload stage for %s exceeded %s — failing for retry (journal preserves completed hosts)", filename, pipelineUploadTimeout)
+			uploadErr = fmt.Errorf("master upload stage timed out after %s", pipelineUploadTimeout)
 		}
 
-		// If the video upload failed there is nothing to advance — fail fast
-		// and let the retry re-queue; do not wait out the thumbnail cap first.
 		if uploadErr != nil {
-			ch.Error("pipeline: upload stage failed for %s: %v — keeping recording for retry", filename, uploadErr)
+			ch.Error("pipeline: master archive upload failed for %s: %v — keeping recording for retry", filename, uploadErr)
 			p.Failed = true
 			p.LastError = uploadErr.Error()
 			return
-		}
-		if len(p.Links) == 0 {
-			ch.Error("pipeline: upload stage produced no links for %s — keeping recording for retry", filename)
-			p.Failed = true
-			p.LastError = "upload produced no links"
-			return
-		}
-
-		// Persist state immediately after upload succeeds so that p.Links
-		// survives a crash before the deferred state save runs.  Without
-		// this, a crash between upload completion and stageSaveMetadata
-		// would lose all download links (only in memory) and force a full
-		// re-upload on resume.
-		if err := server.SavePipelineState(p.toDBState()); err != nil {
-			ch.Warn("pipeline: could not persist state with links for %s: %v", filename, err)
-		}
-
-		// Upload succeeded: links are persisted. Now await the thumbnails with
-		// a generous cap (pipelineThumbnailTimeout) so a deadlocked or starved
-		// thumbnail goroutine can never freeze this stage forever (the node-13
-		// wedge: pipelines stuck at thumbnail_upload with updated==created,
-		// uploads succeeded but files were never cleaned and disk filled). If
-		// they overrun, proceed without them — cleanup keeps the file when the
-		// thumbnail is missing, and ScanThumbnails/backfill fills it in later.
-		select {
-		case thumbErr = <-thumbDone:
-		case <-time.After(pipelineThumbnailTimeout):
-			ch.Error("pipeline: thumbnail stage for %s exceeded %s — proceeding without thumbnails (backfill will retry)", filename, pipelineThumbnailTimeout)
-			thumbErr = fmt.Errorf("thumbnail stage timed out after %s", pipelineThumbnailTimeout)
-		}
-
-		if thumbErr != nil {
-			ch.Warn("pipeline: thumbnail stage failed for %s: %v — will retry in stageSaveMetadata", filename, thumbErr)
-			// …unless the node itself is broken.  Finalizing metadata now would
-			// write the recording without its thumbnail, and the immediate
-			// stageSaveMetadata retry would just re-run the identical work
-			// inside the same outage.  Fail the pipeline instead: the file is
-			// kept, the retry is delayed (pipelineRetryDelay), and the log names
-			// the node rather than the recording.
-			if IsFFmpegUnavailable(thumbErr) {
-				ch.Error("pipeline: %s: ffmpeg could not run on this node — not finalizing metadata without a thumbnail, will retry after the node recovers", filename)
-				p.Failed = true
-				p.LastError = thumbErr.Error()
-				return
-			}
 		}
 
 		if _, statErr := os.Stat(p.FilePath); statErr == nil {
@@ -1423,12 +1343,12 @@ func (pq *PipelineQueue) processPipeline(p *Pipeline) {
 		}
 	}
 
-	// ── Stage: Save Metadata ─────────────────────────────────────────────
+	// ── Stage: Queue for processing node ─────────────────────────────────
 	if p.CurrentStage == StageSaveMetadata {
-		ch.Info("pipeline: stage save_metadata for %s", filename)
-		ch.SetUploadProgress(filename, "saving recording metadata", 90, len(p.Links), len(p.Links), 0, 0, "", nil)
-		if err := p.stageSaveMetadata(ch); err != nil {
-			ch.Error("pipeline: metadata stage failed for %s: %v", filename, err)
+		ch.Info("pipeline: stage queue_for_processing for %s", filename)
+		ch.SetUploadProgress(filename, "queuing for the processing node", 90, 0, 0, 0, 0, "", nil)
+		if err := p.stageQueueForProcessing(ch); err != nil {
+			ch.Error("pipeline: processing-queue stage failed for %s: %v", filename, err)
 			p.Failed = true
 			p.LastError = err.Error()
 			return
@@ -1439,8 +1359,8 @@ func (pq *PipelineQueue) processPipeline(p *Pipeline) {
 	// ── Stage: Cleanup ───────────────────────────────────────────────────
 	if p.CurrentStage == StageCleanup {
 		ch.Info("pipeline: stage cleanup for %s", filename)
-		ch.SetUploadProgress(filename, "cleaning up local files", 95, len(p.Links), len(p.Links), 0, 0, "", nil)
-		if err := p.stageCleanup(ch); err != nil {
+		ch.SetUploadProgress(filename, "cleaning up local files", 95, 0, 0, 0, 0, "", nil)
+		if err := p.stageRecordCleanup(ch); err != nil {
 			ch.Error("pipeline: cleanup stage failed for %s: %v", filename, err)
 			p.Failed = true
 			p.LastError = err.Error()

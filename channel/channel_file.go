@@ -20,6 +20,7 @@ import (
 
 	"github.com/teacat/chaturbate-dvr/chaturbate"
 	"github.com/teacat/chaturbate-dvr/config"
+	"github.com/teacat/chaturbate-dvr/database"
 	"github.com/teacat/chaturbate-dvr/internal"
 	"github.com/teacat/chaturbate-dvr/server"
 	"github.com/teacat/chaturbate-dvr/uploader"
@@ -1673,242 +1674,113 @@ func uploadOrphanedFile(filePath, thumbURL, spriteURL, previewURL string, thumbM
 	}
 
 	filename := filepath.Base(filePath)
-
-	// Safety net: if the file vanished since the caller generated thumbnails
-	// (e.g. a concurrent flow finalized/removed it), uploading it would only
-	// thrash every host for 3 attempts. Bail out — the next scan or merge
-	// re-creates it.
 	if _, err := os.Stat(filePath); err != nil {
-		recoveryLogf(filename, "file vanished before upload (%v) — skipping; will be retried", err)
+		recoveryLogf(filename, "file vanished before upload (%v) — skipping", err)
 		return false
 	}
-
-	// Central min-duration gate: orphan recovery must obey the same "longer
-	// videos only" policy as the channel flow, otherwise sub-threshold clips
-	// (e.g. a lone parked segment flushed on a definitive stop) slip through.
 	if discardIfBelowMinDuration(extractUsernameFromFilename(filename), filePath) {
 		return false
 	}
 
-	recoveryLogf(filename, "uploading %s", filename)
-
-	// Compute file hash for upload journal
-	fileHash, hashErr := internal.FastFileHash(filePath)
-	if hashErr != nil {
-		recoveryLogf(filename, "could not hash (journal skipped): %v", hashErr)
+	fileHash, _ := internal.FastFileHash(filePath)
+	fileSize := int64(0)
+	if st, serr := os.Stat(filePath); serr == nil {
+		fileSize = st.Size()
 	}
 
-	// Load completed hosts from journal
-	var completedHosts []string
+	// Dedicated-processing-node flow: orphan recovery archives to the master
+	// hosts only, then queues the recording for the processing node (which
+	// generates thumbnails and uploads to the playback hosts).
+
+	// Master hosts already holding this content (journal dedup).
+	doneMasters := map[string]bool{}
 	if fileHash != "" {
-		var loadErr error
-		completedHosts, loadErr = server.LoadCompletedHosts(fileHash)
-		if loadErr != nil {
-			recoveryLogf(filename, "could not load journal: %v", loadErr)
-		}
-	}
-
-	// Save preview links first
-	if thumbURL != "" || spriteURL != "" || previewURL != "" {
-		if err := server.SavePreviewLinks(filename, thumbURL, spriteURL, previewURL, nil, nil, nil); err != nil {
-			recoveryLogf(filename, "could not save preview links: %v", err)
-		}
-	}
-
-	upl := uploader.NewMultiHostUploader(
-		cfg.VoeSXAPIKey,
-		cfg.StreamtapeLogin,
-		cfg.StreamtapeKey,
-		cfg.MixdropEmail,
-		cfg.MixdropToken,
-		cfg.LuluStreamKey,
-		cfg.DoodStreamKey,
-		cfg.Upload18Key,
-		cfg.DroploadKey,
-		cfg.FileHostKey,
-		nil, // no logger for orphan recovery
-	)
-
-	allHosts := upl.AvailableHosts()
-
-	// Determine which hosts still need the file
-	hostsToTry := allHosts
-	if len(completedHosts) > 0 {
-		hostsToTry = difference(allHosts, completedHosts)
-		if len(hostsToTry) == 0 {
-			if server.RecordingExists(filename) {
-				recoveryLogf(filename, "all hosts already have this file per journal — skipping upload")
-				// Eviction mode: the file is corrupt (no thumbnail possible)
-				// but already safe in the cloud — delete the local copy even
-				// though nothing new was uploaded this pass.
-				if !thumbMustExist && cfg.DeleteLocalAfterUpload {
-					DeleteSidecarFiles(filePath)
-					if err := removeFileWithRetry(filePath); err != nil {
-						recoveryLogf(filename, "could not remove local file: %v — will retry on next restart", err)
-						return true
-					}
-					if fileHash != "" {
-						if jErr := server.DeleteJournalByHash(fileHash); jErr != nil {
-							recoveryLogf(filename, "could not delete journal: %v", jErr)
-						}
-					}
-					recoveryLogf(filename, "removed local file (evicted corrupt file)")
-				}
-				return true
-			}
-			// All hosts have the file per the journal but the recording row is
-			// missing — the original metadata save failed (e.g. during a
-			// Supabase outage).  Recover the metadata from the local journal's
-			// stored links instead of re-uploading, which would duplicate the
-			// video on every host.
-			//
-			// Tri-state: false can mean "stale journal" (nothing recoverable —
-			// clear the journal and re-upload) OR "thumbnail still missing"
-			// (journal is GOOD — never clear it, that would trigger a wasteful
-			// duplicate re-upload to every host).  Distinguish via the flag so
-			// a thumbnail-defer leaves the journal intact for the next scan.
-			if ok, journalGood := recoverOrphanMetadataFromJournal(filePath, filename, fileHash); ok {
-				return true
-			} else if journalGood {
-				recoveryLogf(filename, "recovery deferred: thumbnail still missing — journal kept, file kept for thumbnail retry")
-				return false
-			}
-			recoveryLogf(filename, "stale journal has no Supabase recording and no recoverable links; clearing journal and re-uploading")
-			if fileHash != "" {
-				if jErr := server.DeleteJournalByHash(fileHash); jErr != nil {
-					recoveryLogf(filename, "could not clear stale journal: %v", jErr)
-				}
-			}
-			completedHosts = nil
-			hostsToTry = allHosts
-		}
-		recoveryLogf(filename, "%d/%d hosts already have this file — uploading to %d remaining",
-			len(completedHosts), len(allHosts), len(hostsToTry))
-	}
-
-	// Use RetryManager for upload retries
-	var allResults []uploader.UploadResult
-	err := DoWithRetry("orphan-"+filename, func() error {
-		attemptResults := upl.UploadSelected(filePath, hostsToTry)
-		allResults = append(allResults, attemptResults...)
-
-		// Save journal entries for each result
-		if fileHash != "" {
-			stat, _ := os.Stat(filePath)
-			var filesize int64
-			if stat != nil {
-				filesize = stat.Size()
-			}
-			for _, r := range attemptResults {
-				status := "success"
-				errMsg := ""
-				if r.Error != nil {
-					status = "failed"
-					errMsg = r.Error.Error()
-				}
-				if jErr := server.SaveJournalEntry(fileHash, filename, r.Host, status, r.DownloadLink, filesize, errMsg); jErr != nil {
-					recoveryLogf(filename, "could not save journal for %s: %v", r.Host, jErr)
+		if completed, cerr := server.LoadCompletedHosts(fileHash); cerr == nil {
+			for _, h := range completed {
+				if uploader.IsMasterHost(h) {
+					doneMasters[h] = true
 				}
 			}
 		}
-
-		success := uploader.GetSuccessfulUploads(attemptResults)
-		recoveryLogf(filename, "upload attempt — %d/%d successful", len(success), len(allHosts))
-		if len(success) >= len(allHosts) {
-			return nil
-		}
-
-		failedHosts := failedHostNames(attemptResults, completedHosts)
-		hostsToTry = failedHosts
-		if len(hostsToTry) == 0 {
-			return nil
-		}
-
-		return fmt.Errorf("%d hosts still pending", len(hostsToTry))
-	}, WithUploadSem(), WithMaxAttempts(3), WithBaseBackoff(60*time.Second))
-
-	// Build links map from all accumulated results — even if one host is down,
-	// the hosts that DID receive the file must be persisted so the recording
-	// gets an embed URL and is playable.
-	links := map[string]string{}
-	var embedURL string
-	for _, r := range allResults {
-		if r.Error == nil && r.DownloadLink != "" {
-			links[r.Host] = r.DownloadLink
-			if embedURL == "" {
-				embedURL = embedURLFromLink(r.Host, r.DownloadLink)
-			}
-		}
 	}
 
-	// Thumbnail gate (mirrors the pipeline's stageSaveMetadata rule): never
-	// persist a recording row whose THUMBNAIL is missing while the local
-	// source could still produce one.  A NULL-thumbnail row that outlives the
-	// file can never be repaired — ScanThumbnails needs the local video — so
-	// retry generation once here and, if it still fails, defer the whole
-	// save: the journal keeps every host's completion, the file stays on
-	// disk, and the next orphan scan resumes via the journal-recovery path
-	// (which regenerates and saves).  Returning false tells callers to keep
-	// the local copy.
-	// Placed AFTER the all-hosts-failed early return: when the video itself
-	// failed to upload there is nothing to save yet, and burning an ffmpeg
-	// generation pass (up to the 3-hour asset timeout) would only stall the
-	// retry loop.
-	if thumbMustExist && thumbURL == "" && len(links) > 0 {
-		recoveryLogf(filename, "thumbnail missing before metadata save — regenerating once")
-		thumb := GenerateThumbnailForFile(filePath)
-		if thumb.ThumbURL != "" {
-			thumbURL = thumb.ThumbURL
-			spriteURL = thumb.SpriteURL
-			previewURL = thumb.PreviewURL
-			if err := server.SavePreviewLinks(filename, thumbURL, spriteURL, previewURL, thumb.ThumbMirrors, thumb.SpriteMirrors, thumb.PreviewMirrors); err != nil {
-				recoveryLogf(filename, "could not save preview links: %v", err)
-			}
-		}
-	}
-	if thumbMustExist && thumbURL == "" && len(links) > 0 {
-		recoveryLogf(filename, "thumbnail generation failed — deferring metadata save, keeping file for thumbnail retry")
+	mu := uploader.NewMastersUploader()
+	if len(mu.AvailableMasters()) == 0 {
+		recoveryLogf(filename, "no master archive hosts configured")
 		return false
 	}
 
-	if err != nil {
-		if len(links) == 0 {
-			recoveryLogf(filename, "[WARN] all upload attempts exhausted — file will be retried on next restart")
-			return false
+	archived := len(doneMasters) > 0
+	for attempt := 1; attempt <= 3 && !archived; attempt++ {
+		results := mu.Upload(filePath)
+		for _, r := range results {
+			status := "success"
+			errMsg := ""
+			if r.Error != nil {
+				status = "failed"
+				errMsg = r.Error.Error()
+			}
+			if fileHash != "" {
+				if jErr := server.SaveJournalEntry(fileHash, filename, r.Host, status, r.DownloadLink, fileSize, errMsg); jErr != nil {
+					recoveryLogf(filename, "could not save journal for %s: %v", r.Host, jErr)
+				}
+			}
+			if r.Error == nil && r.DownloadLink != "" {
+				archived = true
+				recoveryLogf(filename, "master [%s] archived — %s", r.Host, r.DownloadLink)
+			} else if r.Error != nil {
+				recoveryLogf(filename, "master [%s] failed: %v", r.Host, r.Error)
+			}
 		}
-		recoveryLogf(filename, "[WARN] %d/%d hosts succeeded despite errors (%v) — persisting partial links",
-			len(links), len(allHosts), err)
+		if !archived && attempt < 3 {
+			time.Sleep(5 * time.Second)
+		}
+	}
+	if !archived {
+		recoveryLogf(filename, "all master archive hosts failed — keeping local file for retry")
+		return false
 	}
 
-	stat, _ := os.Stat(filePath)
-	var filesize int64
-	if stat != nil {
-		filesize = stat.Size()
-	}
-
+	// Metadata row + queue hand-off for the processing node.
+	username := extractUsernameFromFilename(filename)
 	timestamp := extractTimestampFromFilename(filename)
 	if timestamp == "" {
-		timestamp = time.Now().UTC().Format("2006-01-02T15:04:05Z")
+		if st, serr := os.Stat(filePath); serr == nil {
+			timestamp = st.ModTime().UTC().Format("2006-01-02T15:04:05Z")
+		} else {
+			timestamp = time.Now().UTC().Format("2006-01-02T15:04:05Z")
+		}
 	}
-
-	dur, probeErr := VideoDurationSeconds(filePath)
-	if probeErr != nil {
-		recoveryLogf(filename, "could not probe duration: %v", probeErr)
+	dur, _ := VideoDurationSeconds(filePath)
+	if err := server.SaveRecordingBasics(username, filename, timestamp, "", nil, 0, "", "", "", 0, fileSize, dur); err != nil {
+		recoveryLogf(filename, "could not save recording basics: %v", err)
+		return false
 	}
+	client := server.GetDBClient()
+	if client == nil {
+		return false
+	}
+	if err := client.EnqueueProcessingJob(&database.ProcessingJob{
+		Filename: filename,
+		Username: username,
+		FileHash: fileHash,
+		Filesize: fileSize,
+		Duration: dur,
+	}); err != nil {
+		recoveryLogf(filename, "could not enqueue processing job: %v", err)
+		return false
+	}
+	recoveryLogf(filename, "archived to master hosts and queued for the processing node")
 
-	return saveOrphanMetadataAndCleanup(filePath, filename, fileHash, embedURL, filesize, dur, timestamp, thumbURL, spriteURL, previewURL, links, thumbMustExist)
+	if cfg.DeleteLocalAfterUpload {
+		DeleteSidecarFiles(filePath)
+		if err := removeFileWithRetry(filePath); err != nil {
+			recoveryLogf(filename, "could not remove local file: %v — will retry on next scan", err)
+		}
+	}
+	return true
 }
 
-// saveOrphanMetadataAndCleanup persists recording metadata to Supabase and
-// removes the local file once the recording is safely stored.  Returns true
-// when the upload was handled (metadata saved OR the file intentionally kept),
-// false only when the local copy must be retried on the next scan.
-//
-// thumbMustExist gates local deletion on a generated thumbnail — the same rule
-// the pipeline cleanup uses: a file whose thumbnail is missing is kept so a
-// later ScanThumbnails pass can retry generation (the video itself is already
-// safe on the hosts).  Corrupt-file eviction passes false so the file is
-// deleted even without a thumbnail.
 func saveOrphanMetadataAndCleanup(filePath, filename, fileHash, embedURL string, filesize int64, dur float64, timestamp, thumbURL, spriteURL, previewURL string, links map[string]string, thumbMustExist bool) bool {
 	cfg := server.Config
 	dbSaved := false

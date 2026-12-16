@@ -56,6 +56,9 @@ env:
 jobs:
   rdp:
     runs-on: windows-latest
+    # node-6 is the dedicated processing node (never records). Its repo carries
+    # the same codebase, so this job is skipped there by NODE_ID var.
+    if: ${{ vars.NODE_ID != 'node-6' }}
     # Backstop, deliberately UNDER GitHub's 360-minute job cap: when the platform
     # cap is hit the runner is reclaimed mid-step, which skips every
     # `if: always()` step AND loses the job log (BlobNotFound), leaving a dead

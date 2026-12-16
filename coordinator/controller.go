@@ -161,6 +161,12 @@ func (c *Coordinator) runControllerCycle() {
 	var active, heldNodes, reclaim, deadlineMigrate []database.Node
 	offlineCount := 0
 	for _, n := range nodes {
+		// The dedicated processing node (role='processor', e.g. node-6) never
+		// records: it must not count as a recorder for assignment, cold-start
+		// or reclamation — skip it entirely.
+		if n.Role == "processor" {
+			continue
+		}
 		// A recording remains pinned while its owner is online or draining and
 		// has checked in within the offline grace window. This is intentionally
 		// broader than "active": a node being drained must finish its current

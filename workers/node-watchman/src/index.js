@@ -27,6 +27,9 @@
 // account-B fleet (b-node-1..5) kept being polled after it died (2026-12-15).
 const NODE_GRACE_MS = 20 * 60 * 1000;
 
+// Node repos that run the dedicated processing workflow instead of recording.
+const PROCESSOR_NODE_REPOS = new Set(["node-6"]);
+
 // Only public repos are managed. The pattern keeps unrelated repos out.
 const NODE_REPO_PATTERNS = {
   a: /^node-\d+$/,
@@ -613,7 +616,11 @@ async function buildConfigs(env) {
       }
     }
     for (const repo of repos) {
-      configs.push({ ...nodeConfig(account.owner, repo), token: account.token });
+      const cfg = nodeConfig(account.owner, repo);
+      // node-6 is the dedicated processing node (never records): its
+      // workflow is processor.yml, not the recorder's secure-rdp.yml.
+      if (PROCESSOR_NODE_REPOS.has(repo)) cfg.workflow = "processor.yml";
+      configs.push({ ...cfg, token: account.token });
     }
   }
 

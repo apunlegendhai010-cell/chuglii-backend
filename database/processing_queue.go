@@ -1,0 +1,186 @@
+package database
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"time"
+)
+
+// Processing queue — the hand-off between recording nodes and the dedicated
+// processing node (node-6).
+//
+// Recording nodes stop after archiving a finished recording to the master
+// hosts (Uploadg / Origrid / Hxfile) and enqueue a row here. The processing
+// node claims rows, downloads the master copy, ffmpeg-processes it, uploads
+// it to every playback host and saves the recording links/metadata.
+//
+// Table: public.processing_queue (migration 022).
+
+// ProcessingJob is one row of the processing queue.
+type ProcessingJob struct {
+	ID        string  `json:"id,omitempty"`
+	Filename  string  `json:"filename"`
+	Username  string  `json:"username,omitempty"`
+	FileHash  string  `json:"file_hash,omitempty"`
+	Filesize  int64   `json:"filesize,omitempty"`
+	Duration  float64 `json:"duration,omitempty"`
+	Status    string  `json:"status,omitempty"`
+	Attempts  int     `json:"attempts,omitempty"`
+	Error     string  `json:"error,omitempty"`
+	ClaimedBy string  `json:"claimed_by,omitempty"`
+	ClaimedAt string  `json:"claimed_at,omitempty"`
+	CreatedAt string  `json:"created_at,omitempty"`
+	UpdatedAt string  `json:"updated_at,omitempty"`
+}
+
+// processingStaleClaim is how long a claimed-but-unfinished job may sit before
+// another processing session may take it over (the processor's session dies
+// with its runner; a job checked out by a dead runner must become claimable
+// again).
+const processingStaleClaim = 2 * time.Hour
+
+// EnqueueProcessingJob inserts a recording into the processing queue.
+// Idempotent: an existing row for the same filename is left untouched
+// (ignore-duplicates) so a pipeline retry never re-queues an already-done job.
+func (c *Client) EnqueueProcessingJob(job *ProcessingJob) error {
+	body := map[string]interface{}{
+		"filename":  job.Filename,
+		"username":  job.Username,
+		"file_hash": job.FileHash,
+		"filesize":  job.Filesize,
+		"duration":  job.Duration,
+		"status":    "pending",
+	}
+	resp, err := c.requestPrefer("POST", "/processing_queue?on_conflict=filename", body,
+		"resolution=ignore-duplicates,return=minimal")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("enqueue processing job %s: HTTP %d: %s", job.Filename, resp.StatusCode, string(b))
+	}
+	return nil
+}
+
+// ClaimNextProcessingJob atomically claims the oldest pending job for nodeID.
+// Returns (nil, nil) when the queue has nothing claimable.
+//
+// First re-queues jobs whose claim went stale (processor session died) and
+// failed jobs that still have retry budget after a short backoff.
+func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBackoff time.Duration) (*ProcessingJob, error) {
+	now := time.Now().UTC()
+
+	// Stale claims → pending.
+	staleCutoff := now.Add(-processingStaleClaim).Format(time.RFC3339)
+	c.patchSilently(fmt.Sprintf("/processing_queue?status=eq.processing&claimed_at=lt.%s", url.QueryEscape(staleCutoff)),
+		map[string]interface{}{"status": "pending", "claimed_by": "", "updated_at": now.Format(time.RFC3339)})
+
+	// Failed jobs with retry budget → pending after the backoff.
+	if maxAttempts > 0 {
+		retryCutoff := now.Add(-retryBackoff).Format(time.RFC3339)
+		c.patchSilently(fmt.Sprintf("/processing_queue?status=eq.failed&attempts=lt.%d&updated_at=lt.%s", maxAttempts, url.QueryEscape(retryCutoff)),
+			map[string]interface{}{"status": "pending", "updated_at": now.Format(time.RFC3339)})
+	}
+
+	for attempt := 0; attempt < 5; attempt++ {
+		var jobs []ProcessingJob
+		if err := c.get("/processing_queue?status=eq.pending&order=created_at.asc&limit=1", &jobs); err != nil {
+			return nil, fmt.Errorf("claim processing job: %w", err)
+		}
+		if len(jobs) == 0 {
+			return nil, nil
+		}
+		job := jobs[0]
+		rawNow := time.Now().UTC().Format(time.RFC3339Nano)
+		resp, err := c.requestPrefer("PATCH",
+			fmt.Sprintf("/processing_queue?id=eq.%s&status=eq.pending", url.QueryEscape(job.ID)),
+			map[string]interface{}{
+				"status":     "processing",
+				"claimed_by": nodeID,
+				"claimed_at": rawNow,
+				"attempts":   job.Attempts + 1,
+				"updated_at": rawNow,
+			},
+			"return=representation")
+		if err != nil {
+			return nil, fmt.Errorf("claim processing job: %w", err)
+		}
+		var claimed []ProcessingJob
+		decErr := json.NewDecoder(resp.Body).Decode(&claimed)
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			continue
+		}
+		if decErr == nil && len(claimed) > 0 {
+			return &claimed[0], nil
+		}
+		// Another processor claimed it between our select and patch — try the next.
+	}
+	return nil, nil
+}
+
+// CompleteProcessingJob marks a job done.
+func (c *Client) CompleteProcessingJob(id string) error {
+	return c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(id)),
+		map[string]interface{}{
+			"status":     "done",
+			"error":      "",
+			"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
+		})
+}
+
+// FailProcessingJob records a failed attempt. attempts was already incremented
+// at claim time; the caller decides the retry policy (attempts >= max → dead).
+func (c *Client) FailProcessingJob(id, errMsg string) error {
+	return c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(id)),
+		map[string]interface{}{
+			"status":     "failed",
+			"error":      errMsg,
+			"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
+		})
+}
+
+// patchSilently runs a best-effort PATCH whose failure must not break the
+// caller (housekeeping updates).
+func (c *Client) patchSilently(path string, body interface{}) {
+	resp, err := c.requestWithRetry("PATCH", path, body)
+	if err != nil {
+		return
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+}
+
+// GetMasterJournalLinks returns the successful master-archive (Uploadg /
+// Origrid / Hxfile) links for a recording filename, newest first per host.
+func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, error) {
+	type entry struct {
+		Host      string `json:"host"`
+		Link      string `json:"link"`
+		CreatedAt string `json:"created_at"`
+	}
+	var rows []entry
+	path := fmt.Sprintf("/upload_journal?select=host,link,created_at&filename=eq.%s&status=eq.success&order=created_at.desc&limit=30",
+		url.QueryEscape(filename))
+	if err := c.get(path, &rows); err != nil {
+		return nil, fmt.Errorf("master journal links: %w", err)
+	}
+	out := map[string]string{}
+	for _, r := range rows {
+		if r.Link == "" {
+			continue
+		}
+		switch r.Host {
+		case "Uploadg", "Origrid", "Hxfile":
+			if _, exists := out[r.Host]; !exists {
+				out[r.Host] = r.Link
+			}
+		}
+	}
+	return out, nil
+}

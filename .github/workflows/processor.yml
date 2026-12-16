@@ -1,0 +1,93 @@
+name: Processor Node (node-6)
+run-name: Processor Node${{ github.event.inputs.triggered_by && format(' ({0})', github.event.inputs.triggered_by) || '' }}
+
+# Dedicated processing node. NEVER records, holds no channel and is never
+# assigned one (role='processor' in the nodes table; the assignment
+# controller skips it). Each session claims queued recordings from
+# processing_queue, downloads the master copy from the master-archive hosts
+# (Uploadg / Origrid), processes the video with FFmpeg (faststart remux +
+# thumbnails/sprite/preview) and uploads it to every playback video host.
+#
+# node-watchman dispatches this workflow whenever no session is running.
+on:
+  workflow_dispatch:
+    inputs:
+      triggered_by:
+        description: 'Source of the trigger'
+        required: false
+        default: ''
+
+concurrency:
+  group: processor-node
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  # Stay under the 6h GitHub job cap; the processor exits cleanly at this
+  # deadline and the next session continues from the queue.
+  SESSION_DURATION: '330m'
+
+jobs:
+  processor:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    env:
+      MINI_ENV: ${{ secrets.MINI_ENV }}
+      PROCESSOR_MODE: 'true'
+      NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
+      PROCESSOR_WORK_DIR: 'D:\videos'
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      DATABASE_PASSWORD: ${{ secrets.DATABASE_PASSWORD }}
+      DISABLED_UPLOAD_HOSTS: ${{ secrets.DISABLED_UPLOAD_HOSTS }}
+      UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
+      ORIGRID_API_KEY: ${{ secrets.ORIGRID_API_KEY }}
+      HXFILE_API_KEY: ${{ secrets.HXFILE_API_KEY }}
+
+    steps:
+      - name: Init
+        shell: powershell
+        run: |
+          Get-Process chaturbate-dvr -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          echo "START_TIME=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+
+      - uses: actions/checkout@v5
+
+      # Write the node .env blob (same MINI_ENV secret the recording nodes use);
+      # the binary's loadDotEnv(".env") picks it up at startup.
+      - name: Write .env from MINI_ENV
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MINI_ENV)) { Write-Warning "MINI_ENV secret is empty" }
+          $text = ($env:MINI_ENV -replace "`r`n", "`n")
+          [System.IO.File]::WriteAllText("$PWD\.env", $text, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "[.env] written ($($text.Length) chars)"
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build processor binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path D:\videos | Out-Null
+          go build -o chaturbate-dvr.exe .
+          if (-not (Test-Path chaturbate-dvr.exe)) { throw "build produced no binary" }
+          Write-Host "built $(Get-Item chaturbate-dvr.exe | Select-Object -ExpandProperty Length) bytes"
+
+      - name: Run processing node
+        shell: pwsh
+        env:
+          PROCESSOR_POLL_SECONDS: '20'
+          PROCESSOR_MAX_ATTEMPTS: '3'
+          PROCESSOR_RETRY_MINUTES: '10'
+        run: |
+          & .\chaturbate-dvr.exe --processor-mode --no-tunnel
+          $code = $LASTEXITCODE
+          Write-Host "processor exited with code $code"
+          exit 0

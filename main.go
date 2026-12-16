@@ -24,6 +24,7 @@ import (
 	"github.com/teacat/chaturbate-dvr/logs"
 	"github.com/teacat/chaturbate-dvr/manager"
 	"github.com/teacat/chaturbate-dvr/notifier"
+	"github.com/teacat/chaturbate-dvr/processnode"
 	"github.com/teacat/chaturbate-dvr/router"
 	"github.com/teacat/chaturbate-dvr/server"
 	"github.com/teacat/chaturbate-dvr/site"
@@ -270,6 +271,12 @@ func main() {
 				Usage:   "Path to ffmpeg executable (e.g. C:\\ffmpeg\\bin\\ffmpeg.exe). If not set, PATH is used.",
 				EnvVars: []string{"FFMPEG_PATH"},
 				Value:   "",
+			},
+			&cli.BoolFlag{
+				Name:    "processor-mode",
+				Usage:   "Run as the dedicated processing node (node-6): never records, holds no channel, processes queued recordings",
+				EnvVars: []string{"PROCESSOR_MODE"},
+				Value:   false,
 			},
 			&cli.BoolFlag{
 				Name:  "no-tunnel",
@@ -725,6 +732,15 @@ func start(c *cli.Context) error {
 		}
 	}
 
+	// ── Dedicated processing node (node-6) ───────────────────────────────
+	// Never records, holds no channel and must never be assigned one. It
+	// claims processing_queue jobs, downloads the master copy from the
+	// archive hosts, processes it with ffmpeg and uploads it to every
+	// playback video host.
+	if c.Bool("processor-mode") || strings.EqualFold(os.Getenv("PROCESSOR_MODE"), "true") {
+		return runProcessorNode(c)
+	}
+
 	if server.Config.Cookies == "" || server.Config.UserAgent == "" {
 		fmt.Println("⚠️  Chaturbate API requests may fail — COOKIES and USER_AGENT not set in .env or Supabase")
 		fmt.Printf("   Open .env and fill in your browser cookies from %s:\n", server.Config.Domain)
@@ -1098,4 +1114,51 @@ func startTunnel(port string) {
 	}
 
 	cmd.Wait()
+}
+
+// runProcessorNode runs the dedicated processing node (node-6) worker loop.
+func runProcessorNode(c *cli.Context) error {
+	// Same central upload-key store as the recording nodes: apply fleet-wide
+	// credentials from Supabase over the env-derived values and keep probing.
+	uploadkeys.Start()
+
+	cfg := processnode.DefaultConfig()
+	if v := strings.TrimSpace(os.Getenv("NODE_ID")); v != "" {
+		cfg.NodeID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_WORK_DIR")); v != "" {
+		cfg.WorkDir = v
+	} else if server.Config != nil && strings.TrimSpace(server.Config.OutputDir) != "" {
+		cfg.WorkDir = server.Config.OutputDir
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_POLL_SECONDS")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			cfg.PollInterval = time.Duration(n) * time.Second
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_MAX_ATTEMPTS")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			cfg.MaxAttempts = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_RETRY_MINUTES")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			cfg.RetryBackoff = time.Duration(n) * time.Minute
+		}
+	}
+	// Session budget: a GitHub-hosted runner job is capped at ~6h, so stop
+	// cleanly a little before the deadline (the successor session picks up
+	// whatever is still queued in processing_queue).
+	baseCtx := context.Background()
+	if server.Config != nil && server.Config.SessionDurationParsed > 0 {
+		var cancel context.CancelFunc
+		baseCtx, cancel = context.WithTimeout(baseCtx, server.Config.SessionDurationParsed)
+		defer cancel()
+	}
+	ctx, stop := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return processnode.Run(ctx, cfg)
 }
