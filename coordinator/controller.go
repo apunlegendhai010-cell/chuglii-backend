@@ -159,12 +159,15 @@ func (c *Coordinator) runControllerCycle() {
 	heldSet := map[string]bool{}            // briefly-offline nodes: channels HELD during grace
 	deadlineMigrateSet := map[string]bool{} // nodes whose session deadline is near/past
 	var active, heldNodes, reclaim, deadlineMigrate []database.Node
+	var processorIDs []string
 	offlineCount := 0
 	for _, n := range nodes {
 		// The dedicated processing node (role='processor', e.g. node-6) never
 		// records: it must not count as a recorder for assignment, cold-start
-		// or reclamation — skip it entirely.
-		if n.Role == "processor" {
+		// or reclamation — skip it entirely, but track its ID so housekeeping
+		// can free any channels ever stranded on it.
+		if n.Role == "processor" || strings.EqualFold(n.SoftwareVersion, "processor") {
+			processorIDs = append(processorIDs, n.NodeID)
 			continue
 		}
 		// A recording remains pinned while its owner is online or draining and
@@ -308,6 +311,35 @@ func (c *Coordinator) runControllerCycle() {
 		if d.Status != "offline" || d.CurrentLoad != 0 || d.WebURL != "" {
 			if err := c.Client.MarkNodeOffline(d.NodeID); err != nil {
 				log.Printf("[controller] mark node %s offline error: %v", d.NodeID, err)
+			}
+		}
+	}
+
+	// Ensure dedicated processor nodes never hold stranded channel assignments
+	// (e.g., from an interrupted rebalance or pre-role-migration state).
+	if len(processorIDs) > 0 {
+		procSet := make(map[string]bool, len(processorIDs))
+		for _, id := range processorIDs {
+			procSet[id] = true
+		}
+		stranded := map[string]bool{}
+		for _, ca := range all {
+			if ca.AssignedNode != "" && procSet[ca.AssignedNode] {
+				stranded[ca.AssignedNode] = true
+			}
+		}
+		for id := range stranded {
+			if n, err := c.Client.ReclaimChannels(id); err != nil {
+				log.Printf("[controller] reclaim processor %s error: %v", id, err)
+			} else if n > 0 {
+				log.Printf("[controller] reclaimed %d stranded channels from processor node %s", n, id)
+				// Refresh in-memory snapshot so balanceSite redistributes them this cycle.
+				for i := range all {
+					if all[i].AssignedNode == id && all[i].Status != "recording" {
+						all[i].AssignedNode = ""
+						all[i].Status = "claimed"
+					}
+				}
 			}
 		}
 	}

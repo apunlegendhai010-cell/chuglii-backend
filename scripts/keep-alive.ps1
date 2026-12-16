@@ -1,4 +1,4 @@
-$repoDir = "$env:REPO_DIR"; $dvrExe = "$repoDir\chaturbate-dvr.exe"; $videosDir = "D:\videos"
+﻿$repoDir = "$env:REPO_DIR"; $dvrExe = "$repoDir\chaturbate-dvr.exe"; $videosDir = "D:\videos"
 $dvrLog = "$repoDir\dvr-output.log"; $tunnelUrlFile = "$repoDir\tunnel-url.txt"; $uploadFlag = "$repoDir\upload-complete.flag"
 $cloudflaredPath = "$repoDir\cloudflared.exe"
 $tsIp = "$env:TAILSCALE_IP"
@@ -458,8 +458,14 @@ function Test-TunnelLiveness {
   try {
     $out = & "curl.exe" -s -o NUL -w "%{http_code}" -I $url --connect-timeout 10 -m 25 --noproxy "*" --doh-url "https://cloudflare-dns.com/dns-query" 2>$null
     $code = "$out".Trim(); $rc = $LASTEXITCODE
-  } catch { return $false }
+  } catch { $rc = 1 }
   if ($rc -eq 0) { return $true }
+  # Fallback: try system DNS without DoH in case cloudflare-dns.com DoH returned a stale/transient NXDOMAIN.
+  try {
+    $out2 = & "curl.exe" -s -o NUL -w "%{http_code}" -I $url --connect-timeout 10 -m 25 --noproxy "*" 2>$null
+    $code2 = "$out2".Trim(); $rc2 = $LASTEXITCODE
+    if ($rc2 -eq 0) { return $true }
+  } catch {}
   $hostName = ([uri]$url).Host
   Write-Host "(WARN) Tunnel liveness probe failed for ${hostName}: curl rc=$rc http=$code"; $null = [System.Console]::Out.Flush()
   if ($rc -eq 6)  { Write-Host "(WARN)   → hostname no longer resolves (tunnel registration lapsed)" }
@@ -755,29 +761,35 @@ while ($true) {
   # ═══ Periodic web_url refresh + tunnel liveness (every 5 min) ═══
   if ($tunnelUrl -and $myNodeId) {
     if (-not $lastWebUrlUpdate) { $lastWebUrlUpdate = 0 }
-    if ($elapsed - $lastWebUrlUpdate -ge 300) {
+    if (-not $tunnelProbeFails) { $tunnelProbeFails = 0 }
+    $probeInterval = if ($tunnelProbeFails -gt 0) { 60 } else { 300 }
+    if ($elapsed - $lastWebUrlUpdate -ge $probeInterval) {
       $lastWebUrlUpdate = $elapsed
-      # Verify the advertised URL still answers BEFORE refreshing web_url. A
-      # quick tunnel hostname is deleted from DNS when its edge connection
-      # lapses even though cloudflared keeps running — without this the 5-min
-      # refresh keeps pushing a dead (NXDOMAIN) link to Supabase. Detect it,
-      # blank web_url, and restart cloudflared for a fresh hostname; the
-      # main-loop retry block re-extracts and re-pushes the new URL.
+      # Verify the advertised URL still answers BEFORE refreshing web_url. Require
+      # 2 consecutive probe failures (60s apart) so transient trycloudflare DNS
+      # propagation lag doesn't kill a healthy cloudflared process.
       if (-not (Test-TunnelLiveness $tunnelUrl)) {
-        Write-Host "(TUNNEL-DEAD) $($tunnelUrl) no longer answering — restarting cloudflared for a fresh hostname"; $null = [System.Console]::Out.Flush()
-        Send-Notify "warn" "Tunnel URL went dead (no longer resolves/answers): $tunnelUrl — restarting cloudflared."
-        Clear-NodeWebUrl $myNodeId
-        $tunnelUrl = $null; $lastTunnelUrl = $null; $cachedShortUrl = $null
-        if ($tun) { try { $tun.Kill() } catch {}; try { $tun.WaitForExit(5000) } catch {} }
-        $stderrL = "$repoDir\tunnel-stderr.log"
-        if (Test-Path $stderrL) { Remove-Item $stderrL -Force }
-        if (Test-Path $cloudflaredPath) {
-          $tun = Start-Process -FilePath $cloudflaredPath -ArgumentList "tunnel --url http://localhost:8080 --protocol http2" -WorkingDirectory $repoDir -NoNewWindow -RedirectStandardError $stderrL -PassThru
+        $tunnelProbeFails++
+        if ($tunnelProbeFails -lt 2) {
+          Write-Host "(WARN) Tunnel probe failed ($tunnelProbeFails/2) for $tunnelUrl — will recheck in 60s before restarting"; $null = [System.Console]::Out.Flush()
+        } else {
+          $tunnelProbeFails = 0
+          Write-Host "(TUNNEL-DEAD) $($tunnelUrl) failed 2 consecutive probes — restarting cloudflared for a fresh hostname"; $null = [System.Console]::Out.Flush()
+          Send-Notify "warn" "Tunnel URL went dead (no longer resolves/answers): $tunnelUrl — restarting cloudflared."
+          Clear-NodeWebUrl $myNodeId
+          $tunnelUrl = $null; $lastTunnelUrl = $null; $cachedShortUrl = $null
+          if ($tun) { try { $tun.Kill() } catch {}; try { $tun.WaitForExit(5000) } catch {} }
+          $stderrL = "$repoDir\tunnel-stderr.log"
+          if (Test-Path $stderrL) { Remove-Item $stderrL -Force }
+          if (Test-Path $cloudflaredPath) {
+            $tun = Start-Process -FilePath $cloudflaredPath -ArgumentList "tunnel --url http://localhost:8080 --protocol http2" -WorkingDirectory $repoDir -NoNewWindow -RedirectStandardError $stderrL -PassThru
+          }
+          if (-not $tunnelRetryCount) { $tunnelRetryCount = 0 }
+          $tunnelRetryCount = 0
+          Start-Sleep -Seconds 10
         }
-        if (-not $tunnelRetryCount) { $tunnelRetryCount = 0 }
-        $tunnelRetryCount = 0
-        Start-Sleep -Seconds 10
       } else {
+        $tunnelProbeFails = 0
         Update-NodeWebUrl $myNodeId "$tunnelUrl"
       }
     }
