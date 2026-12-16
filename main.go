@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -1165,6 +1166,41 @@ func runProcessorNode(c *cli.Context) error {
 		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
 			cfg.JobTimeout = time.Duration(n) * time.Minute
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_MIN_FREE_GB")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.MinFreeGB = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_COMPRESS")); v != "" {
+		low := strings.ToLower(v)
+		cfg.Compress = low == "1" || low == "true" || low == "yes"
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_CRF")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.CRF = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_COMPRESS_PRESET")); v != "" {
+		cfg.Preset = v
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_CACHE_GB")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.CacheKeepGB = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_RECOVER_MINUTES")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.RecoverAfter = time.Duration(n) * time.Minute
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_BACKLOG_ALERT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.BacklogAlert = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_ALERT_WEBHOOK")); v != "" {
+		cfg.AlertWebhook = v
 	}
 	// Session budget: a GitHub-hosted runner job is capped at ~6h, so stop
 	// cleanly a little before the deadline (the successor session picks up

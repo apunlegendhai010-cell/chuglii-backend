@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -147,6 +148,86 @@ func (c *Client) ReleaseProcessingJob(id string, prevAttempts int) error {
 			"attempts":   prevAttempts,
 			"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
 		})
+}
+
+// permanentProcessingError lists failure reasons that will never succeed on a
+// retry (missing data), so the auto-recovery sweeper leaves them failed.
+func permanentProcessingError(msg string) bool {
+	m := strings.ToLower(msg)
+	for _, needle := range []string{
+		"recording row missing",
+		"no successful master-archive link",
+		"no machine-downloadable master link",
+		"file entry not found",
+		"unrecoverable",
+	} {
+		if strings.Contains(m, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// RequeueExhaustedProcessingJobs re-opens jobs that exhausted their retry
+// budget after a longer cool-down, unless the failure is permanent (missing
+// row / missing master link). Recording/network failures get another fresh
+// run of attempts so a transient outage never leaves recordings stuck failed.
+func (c *Client) RequeueExhaustedProcessingJobs(maxAttempts int, olderThan time.Duration) (int, error) {
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	var jobs []ProcessingJob
+	path := fmt.Sprintf("/processing_queue?status=eq.failed&attempts=gte.%d&select=id,filename,attempts,error,updated_at&order=updated_at.asc&limit=100", maxAttempts)
+	if err := c.get(path, &jobs); err != nil {
+		return 0, err
+	}
+	cutoff := time.Now().UTC().Add(-olderThan)
+	requeued := 0
+	for _, j := range jobs {
+		if permanentProcessingError(j.Error) {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, j.UpdatedAt); err == nil && t.After(cutoff) {
+			continue
+		}
+		if err := c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(j.ID)),
+			map[string]interface{}{
+				"status":     "pending",
+				"attempts":   0,
+				"error":      "",
+				"claimed_by": "",
+				"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
+			}); err != nil {
+			continue
+		}
+		requeued++
+	}
+	return requeued, nil
+}
+
+// GetProcessingQueueStats returns counts per queue status for heartbeat /
+// backlog monitoring.
+func (c *Client) GetProcessingQueueStats() (pending, processing, failed, done int, err error) {
+	type row struct {
+		Status string `json:"status"`
+	}
+	var rows []row
+	if err = c.get("/processing_queue?select=status&limit=5000", &rows); err != nil {
+		return
+	}
+	for _, r := range rows {
+		switch r.Status {
+		case "pending":
+			pending++
+		case "processing":
+			processing++
+		case "failed":
+			failed++
+		case "done":
+			done++
+		}
+	}
+	return
 }
 
 // CompleteProcessingJob marks a job done.

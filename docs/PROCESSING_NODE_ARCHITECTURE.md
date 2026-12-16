@@ -215,3 +215,47 @@ VikingFile, Streamain, AsiaStream.
 - Working thumbnail/preview hosts: Pixhost (primary) and the freeimage host path;
   all 10 playback video hosts verified working on completed jobs (including re-enabled
   VOE.sx, Streamain, AsiaStream).
+
+## Processing-node upgrades (items 1–10)
+
+Implemented in the processor worker without changing the recorder/queue contract:
+
+1. **Hxfile downloader** — master download order is now Origrid → Uploadg → Hxfile.
+   Hxfile parses the SibSoft download form, POSTs `op=download2`, streams a direct
+   media response if given, or extracts a direct link; if the page demands the
+   free-tier reCAPTCHA it returns a clear permanent error (file is then tried on the
+   next host). Live probe confirmed the captcha gate on a real Hxfile file.
+2. **Parallel downloads** — the global Uploadg download mutex is removed (the old
+   cross-talk was the unfiltered entry list, now matched by filename), so all worker
+   slots can download simultaneously. `PROCESSOR_SERIAL_DOWNLOADS=1` restores the
+   old serialized behaviour as an escape hatch.
+3. **Persistent download cache / resume** — masters download to
+   `D:/videos/cache/<file_hash>.mp4` (`.part` kept on failure/session cancel).
+   Uploadg/Origrid/Hxfile all resume with Range requests from the existing bytes;
+   a completed cached master skips the download on retry (and for a duplicate
+   recording with the same `file_hash`). Cache bounded by `PROCESSOR_CACHE_GB`
+   (default 15 GB, oldest evicted; partials cleaned after 14 days).
+4. **Overlapped pipeline** — thumbnail/sprite/preview generation + image uploads
+   run in parallel with the playback-host video uploads; both must finish before the
+   recording metadata is saved.
+5. **Auto-recovery of exhausted jobs** — maintenance loop re-opens
+   `failed` jobs at `attempts >= MaxAttempts` after `PROCESSOR_RECOVER_MINUTES`
+   (default 60), resetting attempts, skipping permanent data errors (missing row /
+   missing master link / missing Uploadg entry). Optional Discord/webhook alerts via
+   `PROCESSOR_ALERT_WEBHOOK`; backlog alert at `PROCESSOR_BACKLOG_ALERT` pending.
+6. **Live progress + metrics** — heartbeat reports active jobs as `current_load`;
+   downloads log progress once per minute (MB/%); each successful job logs a
+   `processing-stats:` line with download/remux/thumb/upload timings, size and host
+   count; maintenance logs queue counts every 15 minutes.
+7. **Dedup + clean filenames** — hash-keyed master cache reuses a verified download
+   for the same `file_hash`; `upload_journal` per-hash entries already skip hosts
+   that succeeded; merged-segment names (`*.mp4.merged.mp4`) are normalized to
+   `*.mp4` for the processed file.
+8. **Optional compression** — `PROCESSOR_COMPRESS=true` switches ffmpeg from stream
+   copy to x264 CRF transcode (`PROCESSOR_CRF=23`, `PROCESSOR_COMPRESS_PRESET=veryfast`,
+   AAC 128k). Off by default.
+9. **Corrupt-stream guard** — ffprobe duration validation runs on the remuxed output
+   and on the fallback raw master against the queued duration (tolerance max(60s, 35%)).
+   If both fail validation the job fails instead of uploading a truncated/corrupt video.
+10. **Disk guard** — workers check free space on `PROCESSOR_WORK_DIR` before claiming;
+    below `PROCESSOR_MIN_FREE_GB` (default 20 GB) they pause claims and log a warning.

@@ -32,10 +32,12 @@ import (
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 // downloadMasterURLs is the preference order for pulling a recording back
-// from the master archives. Origrid is the most reliable machine download
-// (token page → /dl/<token>); Uploadg is the permanent primary (share-gate
-// proof-of-work + download ticket). Hxfile is not machine-downloadable yet.
-var downloadMasterURLs = []string{"Origrid", "Uploadg"}
+// from the master archives. Origrid is the legacy token page (/dl/<token>);
+// Uploadg is the permanent primary (share-gate proof-of-work + download
+// ticket); Hxfile is a best-effort fallback (its free download page is
+// reCAPTCHA-gated on some files, in which case it returns a clear error and
+// the next master host is tried).
+var downloadMasterURLs = []string{"Origrid", "Uploadg", "Hxfile"}
 
 // DownloadMaster downloads a recording from one of its master-archive links
 // into dest (a file path). When expectedHash is non-empty the downloaded
@@ -51,19 +53,25 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 		tried = true
 		logf("processing: downloading master from %s: %s", host, link)
 		part := dest + ".part"
-		os.Remove(part)
+		// Keep an existing partial file: downloads resume with Range requests
+		// across job retries and processor sessions. Only a hash mismatch or
+		// a permanent/missing-file error discards it.
 		var err error
 		switch host {
 		case "Origrid":
-			err = downloadOrigrid(ctx, link, part)
+			err = downloadOrigrid(ctx, link, part, logf)
 		case "Uploadg":
-			err = downloadUploadg(ctx, link, filename, part)
+			err = downloadUploadg(ctx, link, filename, part, logf)
+		case "Hxfile":
+			err = downloadHxfile(ctx, link, part, logf)
 		}
 		if err == nil {
 			err = verifyDownloadedFile(part, expectedHash)
 		}
 		if err != nil {
-			os.Remove(part)
+			if isPermanentDownloadError(err) {
+				os.Remove(part)
+			}
 			errs = append(errs, fmt.Sprintf("%s: %v", host, err))
 			logf("processing: %s download failed: %v", host, err)
 			continue
@@ -82,6 +90,169 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 		return fmt.Errorf("no machine-downloadable master link (have: %s)", strings.Join(hosts, ","))
 	}
 	return fmt.Errorf("all master downloads failed: %s", strings.Join(errs, "; "))
+}
+
+// isPermanentDownloadError reports whether a partial download file is known
+// to be unusable and should be deleted instead of resumed on the next attempt.
+func isPermanentDownloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"hash mismatch", "not found", "http 404", "http 410", "unrecognized",
+		"requires recaptcha", "no download token", "invalid", "recording row missing",
+	} {
+		if strings.Contains(m, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// progressReader logs transfer progress about once a minute while copying a
+// large master file, so the node log shows live progress for each job.
+type progressReader struct {
+	r     io.Reader
+	done  int64
+	total int64
+	label string
+	logf  func(string, ...any)
+	last  time.Time
+	start time.Time
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.done += int64(n)
+	now := time.Now()
+	if p.logf != nil && now.Sub(p.last) >= 60*time.Second {
+		p.last = now
+		if p.total > 0 {
+			p.logf("processing: %s download progress %.0f/%.0f MB (%.0f%%)", p.label,
+				float64(p.done)/1048576, float64(p.total)/1048576, 100*float64(p.done)/float64(p.total))
+		} else {
+			p.logf("processing: %s download progress %.0f MB", p.label, float64(p.done)/1048576)
+		}
+	}
+	return n, err
+}
+
+// resumableStream downloads rawURL into dest, continuing an existing partial
+// file with Range requests when the server supports it.
+func resumableStream(ctx context.Context, client *http.Client, rawURL, dest string, headers map[string]string, logf func(string, ...any), label string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	var written int64
+	var f *os.File
+	if st, err := os.Stat(dest); err == nil && st.Size() > 0 {
+		f, err = os.OpenFile(dest, os.O_RDWR|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		written = st.Size()
+	} else {
+		var err error
+		f, err = os.Create(dest)
+		if err != nil {
+			return err
+		}
+	}
+	defer f.Close()
+
+	var total int64 = -1
+	for attempt := 0; attempt < 500; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		if written > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", written))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && total > 0 && written == total {
+			resp.Body.Close()
+			break
+		}
+		if resp.StatusCode != 200 && resp.StatusCode != 206 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet(b))
+		}
+		if resp.StatusCode == 206 {
+			var rs, re, rt int64
+			if cr := resp.Header.Get("Content-Range"); cr != "" {
+				if _, perr := fmt.Sscanf(cr, "bytes %d-%d/%d", &rs, &re, &rt); perr == nil && rt > 0 {
+					if rs != written {
+						resp.Body.Close()
+						return fmt.Errorf("range mismatch: server started at %d, wrote %d", rs, written)
+					}
+					total = rt
+				}
+			}
+		} else if total < 0 {
+			if cl := resp.Header.Get("Content-Length"); cl != "" {
+				if n, perr := strconv.ParseInt(cl, 10, 64); perr == nil && n > 0 {
+					total = written + n
+				}
+			}
+		}
+		if resp.StatusCode == 200 && written > 0 {
+			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+				resp.Body.Close()
+				return serr
+			}
+			if terr := f.Truncate(0); terr != nil {
+				resp.Body.Close()
+				return terr
+			}
+			written = 0
+			total = -1
+			if cl := resp.Header.Get("Content-Length"); cl != "" {
+				if n, perr := strconv.ParseInt(cl, 10, 64); perr == nil && n > 0 {
+					total = n
+				}
+			}
+		}
+		pr := &progressReader{r: resp.Body, total: total, label: label, logf: logf, last: time.Now(), start: time.Now()}
+		pr.done = written
+		n, copyErr := io.Copy(f, pr)
+		resp.Body.Close()
+		written += n
+		if copyErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("stream: %w", copyErr)
+		}
+		if total > 0 {
+			if written >= total {
+				break
+			}
+			if n == 0 {
+				return fmt.Errorf("stalled at %d/%d bytes", written, total)
+			}
+			continue
+		}
+		if resp.StatusCode == 200 {
+			break
+		}
+		return fmt.Errorf("206 response without a total size")
+	}
+	if total > 0 && written != total {
+		return fmt.Errorf("incomplete: wrote %d of %d bytes", written, total)
+	}
+	return f.Close()
 }
 
 func verifyDownloadedFile(path, expectedHash string) error {
@@ -127,7 +298,7 @@ func verifyDownloadedFile(path, expectedHash string) error {
 
 var origridTokenRe = regexp.MustCompile(`token:"([^"]+)"`)
 
-func downloadOrigrid(ctx context.Context, pageURL, dest string) error {
+func downloadOrigrid(ctx context.Context, pageURL, dest string, logf func(string, ...any)) error {
 	u, err := url.Parse(pageURL)
 	if err != nil {
 		return fmt.Errorf("parse origrid link: %w", err)
@@ -160,10 +331,10 @@ func downloadOrigrid(ctx context.Context, pageURL, dest string) error {
 	token := string(m[1])
 
 	dlURL := "https://origrid.io/dl/" + token
-	return streamToFile(ctx, dlURL, dest, map[string]string{
+	return resumableStream(ctx, &http.Client{Timeout: 0}, dlURL, dest, map[string]string{
 		"User-Agent": browserUA,
 		"Referer":    page,
-	})
+	}, logf, "Origrid")
 }
 
 // ── Uploadg ─────────────────────────────────────────────────────────────────
@@ -222,6 +393,15 @@ func (c *uploadgClient) do(method, rawPath string, body io.Reader, headers map[s
 // time keeps each ticket bound to its own file.
 var uploadgDownloadMu sync.Mutex
 
+// Downloads can run concurrently now that entries are matched by filename
+// (the old cross-talk was the unfiltered /file-entries list returning another
+// upload's entry, not the ticket itself). PROCESSOR_SERIAL_DOWNLOADS=1 keeps
+// the old one-at-a-time behaviour as an escape hatch.
+func uploadgSerialDownloads() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("PROCESSOR_SERIAL_DOWNLOADS")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
 // findEntryHash locates the Drive entry hash for a recording filename. The
 // list API has no working name/hash filter, so page through entries and match
 // the exact stored name.
@@ -262,9 +442,11 @@ func (c *uploadgClient) findEntryHash(filename string, auth map[string]string) (
 	return "", fmt.Errorf("uploadg file entry not found for %q", filename)
 }
 
-func downloadUploadg(ctx context.Context, shareURL, filename, dest string) error {
-	uploadgDownloadMu.Lock()
-	defer uploadgDownloadMu.Unlock()
+func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf func(string, ...any)) error {
+	if uploadgSerialDownloads() {
+		uploadgDownloadMu.Lock()
+		defer uploadgDownloadMu.Unlock()
+	}
 
 	m := uploadgHashRe.FindStringSubmatch(shareURL)
 	if len(m) < 2 {
@@ -394,13 +576,22 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string) error
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(dest)
-	if err != nil {
-		return err
+	var written int64
+	var f *os.File
+	if st, statErr := os.Stat(dest); statErr == nil && st.Size() > 0 {
+		// Resume the partial download from a previous attempt/session.
+		f, err = os.OpenFile(dest, os.O_RDWR|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		written = st.Size()
+	} else {
+		f, err = os.Create(dest)
+		if err != nil {
+			return err
+		}
 	}
 	defer f.Close()
-
-	var written int64
 	total := int64(-1)
 	dlURLBase := fmt.Sprintf("%s/file-entries/download/%s?download_ticket=%s",
 		c.base, url.PathEscape(entryHash), url.QueryEscape(ticket.Ticket))
@@ -472,7 +663,9 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string) error
 				}
 			}
 		}
-		n, copyErr := io.Copy(f, resp2.Body)
+		pr := &progressReader{r: resp2.Body, total: total, label: "Uploadg", logf: logf, last: time.Now(), start: time.Now()}
+		pr.done = written
+		n, copyErr := io.Copy(f, pr)
 		resp2.Body.Close()
 		written += n
 		if copyErr != nil {
@@ -500,6 +693,127 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string) error
 		return fmt.Errorf("uploadg download incomplete: wrote %d of %d bytes", written, total)
 	}
 	return f.Close()
+}
+
+// ── Hxfile ──────────────────────────────────────────────────────────────────
+//
+// Hxfile is a SibSoft XFileSharing site. Free downloads work through a form:
+// GET the share page → POST op=download2 + id + rand → either a direct media
+// response or a second page that requires a wait + reCAPTCHA. When the site
+// asks for reCAPTCHA the downloader returns a clear permanent error so the
+// caller skips to the next master host instead of hanging.
+
+var (
+	hxInputRe  = regexp.MustCompile(`(?is)<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["']`)
+	hxInputRe2 = regexp.MustCompile(`(?is)<input[^>]*value=["']([^"']*)["'][^>]*name=["']([^"']+)["']`)
+	hxDirectRe = regexp.MustCompile(`(?i)href=["'](https?://[^"']+\.(?:mp4|mkv|webm|mov|avi)(?:\?[^"']*)?|https?://[^"']*dl[^"']*cgi[^"']*)["']`)
+)
+
+func hxParseInputs(html []byte) map[string]string {
+	vals := map[string]string{}
+	for _, m := range hxInputRe.FindAllSubmatch(html, -1) {
+		vals[string(m[1])] = string(m[2])
+	}
+	for _, m := range hxInputRe2.FindAllSubmatch(html, -1) {
+		if _, ok := vals[string(m[2])]; !ok {
+			vals[string(m[2])] = string(m[1])
+		}
+	}
+	return vals
+}
+
+func downloadHxfile(ctx context.Context, pageURL, dest string, logf func(string, ...any)) error {
+	pageURL = strings.TrimSpace(pageURL)
+	if !strings.HasPrefix(pageURL, "http") {
+		return fmt.Errorf("hxfile: unrecognized link %s", pageURL)
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, Timeout: 60 * time.Second}
+	ua := map[string]string{
+		"User-Agent": browserUA,
+		"Accept":     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		"Referer":    "https://hxfile.co/",
+	}
+	resp, html, err := func() (*http.Response, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		for k, v := range ua {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		return resp, b, nil
+	}()
+	if err != nil {
+		return fmt.Errorf("hxfile page: %w", err)
+	}
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("hxfile page HTTP %d", resp.StatusCode)
+	}
+	vals := hxParseInputs(html)
+	if vals["id"] == "" || vals["rand"] == "" {
+		return fmt.Errorf("hxfile page has no download form")
+	}
+	form := url.Values{}
+	form.Set("op", "download2")
+	form.Set("id", vals["id"])
+	form.Set("rand", vals["rand"])
+	form.Set("referer", pageURL)
+	form.Set("method_free", "")
+	form.Set("method_premium", "")
+	form.Set("adblock_detected", "0")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pageURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	for k, v := range ua {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", pageURL)
+	dlClient := &http.Client{Jar: jar, Timeout: 0}
+	dresp, err := dlClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("hxfile post: %w", err)
+	}
+	defer dresp.Body.Close()
+	ct := strings.ToLower(dresp.Header.Get("Content-Type"))
+	cd := strings.ToLower(dresp.Header.Get("Content-Disposition"))
+	if dresp.StatusCode == 200 && (strings.Contains(cd, "attachment") || strings.HasPrefix(ct, "video/") || strings.Contains(ct, "octet-stream")) {
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		if err := writeStreamToFile(dresp.Body, dest); err != nil {
+			return fmt.Errorf("hxfile stream: %w", err)
+		}
+		logf("processing: Hxfile download complete (%s)", ct)
+		return nil
+	}
+	if dresp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(dresp.Body, 4096))
+		return fmt.Errorf("hxfile download HTTP %d: %s", dresp.StatusCode, snippet(b))
+	}
+	body, _ := io.ReadAll(io.LimitReader(dresp.Body, 2<<20))
+	lower := strings.ToLower(string(body))
+	if strings.Contains(lower, "g-recaptcha") || strings.Contains(lower, "wrong captcha") || strings.Contains(lower, "recaptcha") {
+		return fmt.Errorf("hxfile requires reCAPTCHA for free downloads — not machine-downloadable (use the Uploadg master)")
+	}
+	if m := hxDirectRe.FindSubmatch(body); len(m) >= 2 {
+		direct := strings.ReplaceAll(string(m[1]), "&amp;", "&")
+		logf("processing: Hxfile direct link found, downloading")
+		return resumableStream(ctx, &http.Client{Jar: jar, Timeout: 0}, direct, dest, map[string]string{
+			"User-Agent": browserUA,
+			"Referer":    pageURL,
+		}, logf, "Hxfile")
+	}
+	return fmt.Errorf("hxfile: download page did not yield a file or direct link")
 }
 
 // streamToFile downloads url into dest with optional extra headers.

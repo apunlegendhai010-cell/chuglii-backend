@@ -103,6 +103,11 @@ jobs:
           PROCESSOR_RETRY_MINUTES: '10'
           PROCESSOR_WORKERS: '3'
           PROCESSOR_JOB_TIMEOUT_MINUTES: '60'
+          PROCESSOR_MIN_FREE_GB: '20'
+          PROCESSOR_CACHE_GB: '15'
+          PROCESSOR_RECOVER_MINUTES: '60'
+          PROCESSOR_BACKLOG_ALERT: '25'
+          PROCESSOR_COMPRESS: 'false'
         run: |
           & .\chaturbate-dvr.exe --processor-mode --no-tunnel
           $code = $LASTEXITCODE

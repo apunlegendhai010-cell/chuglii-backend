@@ -3,12 +3,20 @@ package processnode
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/teacat/chaturbate-dvr/channel"
@@ -45,7 +53,23 @@ type Config struct {
 	// JobTimeout caps a single job (download + ffmpeg + thumbnails + uploads)
 	// so one wedged transfer cannot occupy a worker forever.
 	JobTimeout time.Duration
-	Logger     Logger
+	// MinFreeGB pauses claiming when the work volume has less free space.
+	MinFreeGB int
+	// Compress opts into a light x264 transcode instead of stream-copy remux
+	// (default off: remux is fast and lossless; compression is CPU-heavy).
+	Compress bool
+	CRF      int
+	Preset   string
+	// CacheKeepGB bounds the retained raw-master cache (resume + same-hash
+	// dedup). Partial .part files are kept for resume regardless.
+	CacheKeepGB int
+	// RecoverAfter is how long an exhausted (failed x MaxAttempts) job must
+	// sit before the maintenance loop re-opens it (unless permanently dead).
+	RecoverAfter time.Duration
+	// BacklogAlert sends PROCESSOR_ALERT_WEBHOOK when pending jobs exceed it.
+	BacklogAlert int
+	AlertWebhook string
+	Logger       Logger
 }
 
 // DefaultConfig returns the processing-node defaults.
@@ -58,6 +82,12 @@ func DefaultConfig() Config {
 		RetryBackoff: 10 * time.Minute,
 		Workers:      3,
 		JobTimeout:   60 * time.Minute,
+		MinFreeGB:    20,
+		CRF:          23,
+		Preset:       "veryfast",
+		CacheKeepGB:  15,
+		RecoverAfter: time.Hour,
+		BacklogAlert: 25,
 		Logger:       stdLogger{},
 	}
 }
@@ -66,10 +96,17 @@ func (c *Config) ensureDirs() error {
 	if err := os.MkdirAll(c.WorkDir, 0o755); err != nil {
 		return err
 	}
-	return os.MkdirAll(c.scratchDir(), 0o755)
+	if err := os.MkdirAll(c.scratchDir(), 0o755); err != nil {
+		return err
+	}
+	return os.MkdirAll(c.cacheDir(), 0o755)
 }
 
 func (c *Config) scratchDir() string { return filepath.Join(c.WorkDir, "scratch") }
+func (c *Config) cacheDir() string   { return filepath.Join(c.WorkDir, "cache") }
+
+// activeJobCount is reported in the node heartbeat as current_load.
+var activeJobCount atomic.Int32
 
 // Run is the processing node main loop. It never records and holds no
 // channel: it heartbeats as a role='processor' node, claims queued jobs from
@@ -99,8 +136,15 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := client.RequeueProcessingJobs(); err != nil {
 		cfg.Logger.Warn("[%s] boot requeue of processing rows: %v", cfg.NodeID, err)
 	}
+	pruneCache(&cfg)
+	if n, rerr := client.RequeueExhaustedProcessingJobs(cfg.MaxAttempts, cfg.RecoverAfter); rerr != nil {
+		cfg.Logger.Warn("[%s] boot requeue of exhausted jobs: %v", cfg.NodeID, rerr)
+	} else if n > 0 {
+		cfg.Logger.Info("[%s] re-opened %d failed job(s) that exhausted their retries", cfg.NodeID, n)
+	}
 
 	go heartbeatLoop(ctx, client, &cfg)
+	go maintenanceLoop(ctx, client, &cfg)
 
 	cfg.Logger.Info("[%s] processing node started — work dir %s, %d worker(s), poll %s, job timeout %s",
 		cfg.NodeID, cfg.WorkDir, cfg.Workers, cfg.PollInterval, cfg.JobTimeout)
@@ -124,6 +168,19 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 		if ctx.Err() != nil {
 			return
 		}
+		// Disk guard: never start a multi-GB download when the work volume is
+		// nearly full. Sleep and re-check instead of claiming (and failing) a
+		// job that cannot fit.
+		if cfg.MinFreeGB > 0 {
+			if free, ferr := freeDiskBytes(cfg.WorkDir); ferr == nil && free < uint64(cfg.MinFreeGB)<<30 {
+				cfg.Logger.Warn("[%s/w%d] low disk space on %s: %.1f GB free (< %d GB) — pausing claims",
+					cfg.NodeID, idx, cfg.WorkDir, float64(free)/(1<<30), cfg.MinFreeGB)
+				if !sleepCtx(ctx, 2*time.Minute) {
+					return
+				}
+				continue
+			}
+		}
 		job, err := client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff)
 		if err != nil {
 			cfg.Logger.Warn("[%s/w%d] claim job: %v", cfg.NodeID, idx, err)
@@ -140,6 +197,7 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 		}
 
 		cfg.Logger.Info("[%s/w%d] claimed job %s (attempt %d/%d)", cfg.NodeID, idx, job.Filename, job.Attempts, cfg.MaxAttempts)
+		activeJobCount.Add(1)
 		jobCtx, cancel := context.WithTimeout(ctx, cfg.JobTimeout)
 		jobErr := func() (err error) {
 			defer func() {
@@ -150,6 +208,7 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 			return processJob(jobCtx, client, cfg, job)
 		}()
 		cancel()
+		activeJobCount.Add(-1)
 
 		// Clean the scratch area on both outcomes.
 		os.RemoveAll(filepath.Join(cfg.scratchDir(), job.ID))
@@ -201,7 +260,7 @@ func heartbeatLoop(ctx context.Context, client *database.Client, cfg *Config) {
 		}
 		// HeartbeatNode writes last_heartbeat=now(); UpsertNode alone does not
 		// (its JSON omits the empty timestamp), which left the row stale.
-		if err := client.HeartbeatNode(cfg.NodeID, 0); err != nil {
+		if err := client.HeartbeatNode(cfg.NodeID, int(activeJobCount.Load())); err != nil {
 			cfg.Logger.Warn("[%s] heartbeat: %v", cfg.NodeID, err)
 		}
 		if err := client.EnsureNodeOnline(cfg.NodeID); err != nil {
@@ -224,18 +283,22 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// processJob runs one recording through: download from master archive →
-// ffmpeg process → thumbnails → upload to every playback host → save links.
+// processJob runs one recording through: (cache/resume) download from master
+// archive → ffmpeg process → thumbnails + playback uploads in parallel → save
+// links + metadata.
 func processJob(ctx context.Context, client *database.Client, cfg *Config, job *database.ProcessingJob) error {
 	logf := cfg.Logger.Info
 	warnf := cfg.Logger.Warn
+	jobStart := time.Now()
 
 	filename := job.Filename
 	workDir := filepath.Join(cfg.scratchDir(), job.ID)
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir scratch: %w", err)
 	}
-	rawPath := filepath.Join(workDir, filename)
+	if err := os.MkdirAll(cfg.cacheDir(), 0o755); err != nil {
+		return fmt.Errorf("mkdir cache: %w", err)
+	}
 
 	// ── 1. master links from the journal ────────────────────────────────
 	links, err := client.GetMasterJournalLinks(filename)
@@ -258,56 +321,103 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		username = job.Username
 	}
 
-	// ── 3. download the master copy ─────────────────────────────────────
+	// ── 3. download the master copy (cached/resumable) ──────────────────
 	fileHash := job.FileHash
-	if err := DownloadMaster(ctx, links, rawPath, filename, fileHash, logf); err != nil {
-		return fmt.Errorf("download master: %w", err)
+	cachePath := cacheFilePath(cfg, job)
+	rawPath := cachePath
+	var downloadDur time.Duration
+	if st, serr := os.Stat(cachePath); serr == nil && st.Size() > 0 {
+		if verr := verifyDownloadedFile(cachePath, fileHash); verr == nil {
+			logf("processing: %s using cached master (%d bytes, download skipped)", filename, st.Size())
+		} else {
+			warnf("processing: cached master for %s is invalid (%v) — re-downloading", filename, verr)
+			os.Remove(cachePath)
+			os.Remove(cachePath + ".part")
+		}
 	}
+	if st, serr := os.Stat(cachePath); serr != nil || st.Size() == 0 {
+		dlStart := time.Now()
+		if err := DownloadMaster(ctx, links, cachePath, filename, fileHash, logf); err != nil {
+			return fmt.Errorf("download master: %w", err)
+		}
+		downloadDur = time.Since(dlStart)
+	}
+	// A completed cache file and any leftover .part are the same content; drop
+	// the part once the master is verified.
+	os.Remove(cachePath + ".part")
+	st0, err := os.Stat(cachePath)
+	if err != nil {
+		return fmt.Errorf("master file missing after download: %w", err)
+	}
+	logf("processing: %s master ready (%d bytes) in %s", filename, st0.Size(), downloadDur.Round(time.Millisecond))
 
-	// ── 4. ffmpeg process (faststart MP4 remux) ─────────────────────────
-	// Output keeps the recording's own filename (in its own subdir) so the
-	// generated thumbnail/sprite/preview asset names match the recording.
+	// ── 4. ffmpeg process (faststart MP4 remux, optional CRF transcode) ──
 	procDir := filepath.Join(workDir, "processed")
 	if err := os.MkdirAll(procDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir processed: %w", err)
 	}
-	processedPath := filepath.Join(procDir, ensureMP4Name(filename))
-	if err := ffmpegProcess(ctx, rawPath, processedPath, warnf); err != nil {
-		// Non-fatal: fall back to the original master file.
-		warnf("processing: ffmpeg remux failed for %s: %v — using the original file", filename, err)
-		processedPath = rawPath
-	} else {
-		// Keep the smallest of the two on disk.
-		if st, serr := os.Stat(rawPath); serr == nil && st.Size() > 0 {
-			os.Remove(rawPath)
+	processedPath := filepath.Join(procDir, normalizeOutputName(filename))
+	remuxStart := time.Now()
+	remuxErr := ffmpegProcess(ctx, rawPath, processedPath, cfg, warnf)
+	if remuxErr == nil {
+		if verr := validateMediaDuration(processedPath, rec.Duration); verr != nil {
+			warnf("processing: ffmpeg output failed validation for %s: %v", filename, verr)
+			remuxErr = verr
 		}
 	}
+	if remuxErr != nil {
+		// Non-fatal fallback to the original master, but the master itself must
+		// not be obviously truncated/corrupt.
+		warnf("processing: ffmpeg remux failed for %s: %v — using the original file", filename, remuxErr)
+		os.Remove(processedPath)
+		if verr := validateMediaDuration(rawPath, rec.Duration); verr != nil {
+			return fmt.Errorf("master media invalid for %s: %w", filename, verr)
+		}
+		processedPath = rawPath
+	}
+	remuxDur := time.Since(remuxStart)
+
 	st, err := os.Stat(processedPath)
 	if err != nil {
 		return fmt.Errorf("processed file missing: %w", err)
 	}
 	fileSize := st.Size()
-
 	dur := rec.Duration
 	if d, derr := channel.VideoDurationSeconds(processedPath); derr == nil && d > 0 {
 		dur = d
 	}
 	logf("processing: %s processed (%d bytes, %.0fs)", filename, fileSize, dur)
 
-	// ── 5. thumbnails / sprite / preview ────────────────────────────────
-	th := channel.GenerateThumbnailForFile(processedPath)
+	// ── 5+6. thumbnails / sprite / preview in parallel with playback uploads ──
+	// Thumbnail generation uploads 3 assets to several image hosts; running it
+	// concurrently with the video uploads cuts per-job wall time noticeably.
+	type thumbOut struct {
+		th  channel.ThumbnailResult
+		dur time.Duration
+	}
+	thumbCh := make(chan thumbOut, 1)
+	go func() {
+		t0 := time.Now()
+		th := channel.GenerateThumbnailForFile(processedPath)
+		if th.ThumbURL != "" {
+			if err := server.SavePreviewLinks(filename, th.ThumbURL, th.SpriteURL, th.PreviewURL,
+				th.ThumbMirrors, th.SpriteMirrors, th.PreviewMirrors); err != nil {
+				warnf("processing: could not save preview links eagerly for %s: %v", filename, err)
+			}
+		}
+		thumbCh <- thumbOut{th: th, dur: time.Since(t0)}
+	}()
+
+	uploadStart := time.Now()
+	links2, embedURL, uploadErr := uploadToPlaybackHosts(filename, processedPath, fileHash, fileSize, cfg)
+	uploadDur := time.Since(uploadStart)
+	tout := <-thumbCh
+	th := tout.th
 	if th.ThumbURL == "" {
 		return fmt.Errorf("thumbnail generation failed for %s", filename)
 	}
-	if err := server.SavePreviewLinks(filename, th.ThumbURL, th.SpriteURL, th.PreviewURL,
-		th.ThumbMirrors, th.SpriteMirrors, th.PreviewMirrors); err != nil {
-		warnf("processing: could not save preview links eagerly for %s: %v", filename, err)
-	}
-
-	// ── 6. upload to every playback video host ──────────────────────────
-	links2, embedURL, err := uploadToPlaybackHosts(filename, processedPath, fileHash, fileSize, cfg)
-	if err != nil {
-		return err
+	if uploadErr != nil {
+		return uploadErr
 	}
 
 	// ── 7. persist recording metadata + links + thumbnails ──────────────
@@ -326,8 +436,208 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	); err != nil {
 		return fmt.Errorf("save recording metadata: %w", err)
 	}
+
+	// ── 8. metrics + cache retention ────────────────────────────────────
+	totalDur := time.Since(jobStart)
+	logf("processing-stats: filename=%s hash=%s total_ms=%d download_ms=%d remux_ms=%d thumb_ms=%d upload_ms=%d size_mb=%.1f hosts_ok=%d",
+		filename, shortHash(fileHash), totalDur.Milliseconds(), downloadDur.Milliseconds(),
+		remuxDur.Milliseconds(), tout.dur.Milliseconds(), uploadDur.Milliseconds(),
+		float64(fileSize)/(1<<20), len(links2))
 	logf("processing: %s uploaded to %d playback hosts and saved", filename, len(links2))
+	pruneCache(cfg)
 	return nil
+}
+
+// ── cache / output-name / validation helpers ───────────────────────────────
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
+// cacheFilePath is the persistent raw-master path for a job. Keyed by
+// file_hash so a retry/session restart resumes or skips the download, and a
+// duplicate recording with the same content hits the cache too.
+func cacheFilePath(cfg *Config, job *database.ProcessingJob) string {
+	key := strings.ToLower(strings.TrimSpace(job.FileHash))
+	if key == "" {
+		sum := sha256.Sum256([]byte(job.Filename))
+		key = hex.EncodeToString(sum[:16])
+	}
+	var b strings.Builder
+	for _, r := range key {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		b.WriteString("job")
+	}
+	return filepath.Join(cfg.cacheDir(), b.String()+".mp4")
+}
+
+// normalizeOutputName cleans merged-segment names (e.g.
+// user_2026-12-16_07-22-55.mp4.merged.mp4 → user_2026-12-16_07-22-55.mp4)
+// and forces an .mp4 extension for the processed file.
+func normalizeOutputName(name string) string {
+	base := filepath.Base(name)
+	for {
+		low := strings.ToLower(base)
+		if strings.HasSuffix(low, ".merged.mp4") {
+			base = base[:len(base)-len(".merged.mp4")]
+			continue
+		}
+		if strings.HasSuffix(low, ".merged") {
+			base = base[:len(base)-len(".merged")]
+			continue
+		}
+		break
+	}
+	if strings.ToLower(filepath.Ext(base)) != ".mp4" {
+		base = strings.TrimSuffix(base, filepath.Ext(base)) + ".mp4"
+	}
+	return base
+}
+
+// validateMediaDuration checks the file is a readable, non-empty media file
+// whose duration agrees with the recorded duration (when both are known).
+// Guards against uploading a truncated/corrupt master.
+func validateMediaDuration(path string, expected float64) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if st.Size() == 0 {
+		return fmt.Errorf("media file is empty")
+	}
+	got, derr := channel.VideoDurationSeconds(path)
+	if derr != nil || got <= 0 {
+		if expected > 0 {
+			return fmt.Errorf("ffprobe could not read duration: %v", derr)
+		}
+		return nil // no expectation (e.g. partial test files)
+	}
+	if expected > 0 {
+		tol := math.Max(60, 0.35*expected)
+		if math.Abs(got-expected) > tol {
+			return fmt.Errorf("duration mismatch: got %.0fs want %.0fs (tolerance %.0fs)", got, expected, tol)
+		}
+	}
+	return nil
+}
+
+// pruneCache bounds retained completed cache files to CacheKeepGB (oldest
+// removed first). Partial .part files are kept for resume and only removed
+// when older than 14 days.
+func pruneCache(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	entries, err := os.ReadDir(cfg.cacheDir())
+	if err != nil {
+		return
+	}
+	type cf struct {
+		path string
+		size int64
+		mod  time.Time
+	}
+	var completed []cf
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			continue
+		}
+		full := filepath.Join(cfg.cacheDir(), e.Name())
+		if strings.HasSuffix(e.Name(), ".part") {
+			if time.Since(info.ModTime()) > 14*24*time.Hour {
+				os.Remove(full)
+			}
+			continue
+		}
+		completed = append(completed, cf{path: full, size: info.Size(), mod: info.ModTime()})
+		total += info.Size()
+	}
+	limit := int64(cfg.CacheKeepGB) << 30
+	if limit <= 0 {
+		limit = 15 << 30
+	}
+	if total <= limit {
+		return
+	}
+	sort.Slice(completed, func(i, j int) bool { return completed[i].mod.Before(completed[j].mod) })
+	for _, f := range completed {
+		if total <= limit {
+			break
+		}
+		if os.Remove(f.path) == nil {
+			total -= f.size
+		}
+	}
+}
+
+// ── maintenance: auto-recovery, queue stats, alerts ────────────────────────
+
+func maintenanceLoop(ctx context.Context, client *database.Client, cfg *Config) {
+	// Small initial delay so boot logs settle.
+	if !sleepCtx(ctx, 2*time.Minute) {
+		return
+	}
+	var lastBacklogAlert time.Time
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	run := func() {
+		if n, err := client.RequeueExhaustedProcessingJobs(cfg.MaxAttempts, cfg.RecoverAfter); err != nil {
+			cfg.Logger.Warn("[%s] maintenance requeue: %v", cfg.NodeID, err)
+		} else if n > 0 {
+			msg := fmt.Sprintf("node-6 auto-reopened %d failed job(s) (exhausted retries, transient errors)", n)
+			cfg.Logger.Info("[%s] maintenance: %s", cfg.NodeID, msg)
+			sendAlert(cfg, msg)
+		}
+		p, pr, f, d, err := client.GetProcessingQueueStats()
+		if err != nil {
+			cfg.Logger.Warn("[%s] maintenance queue stats: %v", cfg.NodeID, err)
+			return
+		}
+		cfg.Logger.Info("[%s] queue: pending=%d processing=%d failed=%d done=%d", cfg.NodeID, p, pr, f, d)
+		if cfg.BacklogAlert > 0 && p >= cfg.BacklogAlert && time.Since(lastBacklogAlert) > time.Hour {
+			lastBacklogAlert = time.Now()
+			sendAlert(cfg, fmt.Sprintf("node-6 processing backlog: %d pending, %d processing, %d failed", p, pr, f))
+		}
+	}
+	run()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
+	}
+}
+
+func sendAlert(cfg *Config, msg string) {
+	if cfg == nil || strings.TrimSpace(cfg.AlertWebhook) == "" {
+		return
+	}
+	body, _ := json.Marshal(map[string]string{"content": msg})
+	req, err := http.NewRequest(http.MethodPost, cfg.AlertWebhook, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		cfg.Logger.Warn("[%s] alert webhook: %v", cfg.NodeID, err)
+		return
+	}
+	resp.Body.Close()
 }
 
 // uploadToPlaybackHosts uploads the processed file to every available
@@ -441,17 +751,31 @@ func ensureMP4Name(name string) string {
 	return base + ".mp4"
 }
 
-// ffmpegProcess remuxes the downloaded recording into a streamable MP4
-// (faststart: moov atom before mdat) with -c copy — the FFmpeg open-source
-// media toolchain is the processor's "processing system".
-func ffmpegProcess(ctx context.Context, in, out string, warnf func(string, ...any)) error {
-	args := []string{
-		"-y", "-hide_banner", "-loglevel", "error",
-		"-i", in,
-		"-c", "copy",
-		"-movflags", "+faststart",
-		"-f", "mp4",
-		out,
+// ffmpegProcess turns the downloaded recording into a streamable MP4
+// (faststart: moov atom before mdat). Default is a lossless -c copy remux;
+// with cfg.Compress it instead does a light x264 CRF transcode to shrink the
+// file before uploading to playback hosts.
+func ffmpegProcess(ctx context.Context, in, out string, cfg *Config, warnf func(string, ...any)) error {
+	args := []string{"-y", "-hide_banner", "-loglevel", "error", "-i", in}
+	if cfg != nil && cfg.Compress {
+		crf := cfg.CRF
+		if crf <= 0 {
+			crf = 23
+		}
+		preset := cfg.Preset
+		if preset == "" {
+			preset = "veryfast"
+		}
+		args = append(args,
+			"-c:v", "libx264", "-preset", preset, "-crf", strconv.Itoa(crf),
+			"-c:a", "aac", "-b:a", "128k",
+			"-movflags", "+faststart", "-f", "mp4", out)
+	} else {
+		args = append(args,
+			"-c", "copy",
+			"-movflags", "+faststart",
+			"-f", "mp4",
+			out)
 	}
 	cmd := config.FFmpegCommandContext(ctx, args...)
 	var stderr bytes.Buffer
