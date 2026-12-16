@@ -118,7 +118,8 @@ func TestVikingFileMultipartUploadSuccess(t *testing.T) {
 	}
 }
 
-func TestVikingFilePartRetryOn503(t *testing.T) {	var part1Calls int
+func TestVikingFilePartRetryOn503(t *testing.T) {
+	var part1Calls int
 	var mu sync.Mutex
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

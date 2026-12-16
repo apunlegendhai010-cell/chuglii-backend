@@ -22,21 +22,27 @@ import (
 // the copies alive. Its €18/TB permanent plan remains an option if the
 // tier ever needs a third host.
 
-// MasterHosts lists the ACTIVE archive-tier hosts we upload to, in
-// preference order: Uploadg (999 TB, never expires — verified
-// expires_at=null), Hxfile (unlimited storage, files expire after 180 days
-// inactivity; 2024 MB per-file cap), FreeDL (unlimited storage, files kept
-// 180 days even with 0 downloads; 10 GB per-file cap).
+// MasterHosts lists the ACTIVE archive-tier hosts we upload to:
+// Uploadg (999 TB, never expires — verified expires_at=null) is the only one,
+// and the only machine-downloadable master (its share-gate flow is the
+// processor's primary source).
 //
-// Origrid was REMOVED from the active tier (2026-12-16): its free plan caps
-// storage at 50 GB, which the fleet filled almost immediately. Its existing
-// journaled links are still treated as masters (LegacyMasterHosts) so old
-// archive pages never leak into recordings.links / the site player.
-var MasterHosts = []string{"Uploadg", "Hxfile", "FreeDL"}
+// Retired from the active tier (all moved to LegacyMasterHosts — their
+// existing journaled links remain master-only so old archive pages never leak
+// into recordings.links / the site player):
+//   - Origrid (2026-12-16): free plan caps storage at 50 GB — fleet filled it.
+//   - Hxfile (2026-12-16): uploads fine but its free downloads are reCAPTCHA-
+//     gated (verified live) and its API direct_link endpoint requires premium
+//     ("You dont have premium view point") — upload-only redundancy with no
+//     machine download.
+//   - FreeDL (2026-12-16, same day as integration): uploads fine but free
+//     downloads run a 60 s countdown + hCaptcha + an ad-gate, and its API
+//     blocks direct links entirely ("This function not allowed in API").
+var MasterHosts = []string{"Uploadg"}
 
 // LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
 // anymore, but their existing journal links remain master-only.
-var LegacyMasterHosts = []string{"Origrid"}
+var LegacyMasterHosts = []string{"Origrid", "Hxfile", "FreeDL"}
 
 var masterHostSet = func() map[string]bool {
 	m := map[string]bool{}

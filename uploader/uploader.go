@@ -142,6 +142,7 @@ type MultiHostUploader struct {
 	upload18      *Upload18Uploader
 	dropload      *DroploadUploader
 	filehost      *FileHostUploader
+	savefiles     *SaveFilesUploader
 	anonmp4       *AnonMP4Uploader
 	vikingfile    *VikingFileUploader
 	fileditch     *FileDitchUploader
@@ -534,6 +535,13 @@ func (m *MultiHostUploader) initHosts() {
 		if m.filehost != nil && m.filehost.keys.count() > 0 && !isGloballyDisabled("FileHost") {
 			m.hosts["FileHost"] = m.filehost.UploadWithProgress
 		}
+		// SaveFiles: unlimited storage/bandwidth, 20 GB/file, adult allowed
+		// (staff, WJunction); free files removed after 60 days without a
+		// view/download — playback-host traffic sustains the clock. Key from
+		// the SAVEFILES_API_KEY env.
+		if m.savefiles != nil && m.savefiles.keys.count() > 0 && !isGloballyDisabled("SaveFiles") {
+			m.hosts["SaveFiles"] = m.savefiles.UploadWithProgress
+		}
 		// AnonMP4: always available (no API key required)
 		if m.anonmp4 != nil && !isGloballyDisabled("AnonMP4") {
 			m.hosts["AnonMP4"] = m.anonmp4.UploadWithProgress
@@ -554,7 +562,7 @@ func (m *MultiHostUploader) initHosts() {
 }
 
 // NewMultiHostUploader creates a new multi-host uploader
-func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEmail, mixdropToken, luluStreamKey, doodStreamKey, upload18Key, droploadKey, fileHostKey string, log Logger) *MultiHostUploader {
+func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEmail, mixdropToken, luluStreamKey, doodStreamKey, upload18Key, droploadKey, fileHostKey, saveFilesKey string, log Logger) *MultiHostUploader {
 	if log == nil {
 		log = &nilLogger{}
 	}
@@ -572,6 +580,7 @@ func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEm
 		upload18:   NewUpload18Uploader(upload18Key),
 		dropload:   NewDroploadUploader(droploadKey),
 		filehost:   NewFileHostUploader(fileHostKey),
+		savefiles:  NewSaveFilesUploader(saveFilesKey),
 		anonmp4:    NewAnonMP4Uploader(),
 		vikingfile: NewVikingFileUploader(),
 		fileditch:  NewFileDitchUploader(),

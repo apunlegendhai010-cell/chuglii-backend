@@ -35,8 +35,10 @@ import (
 
 // MasterHosts mirrors uploader.MasterHosts (kept as a literal so the
 // processor package does not import the uploader's key-dependent init paths
-// in tests).
-var MasterHosts = []string{"Uploadg", "Hxfile", "FreeDL"}
+// in tests). Hxfile and FreeDL were retired 2026-12-16 (captcha-gated
+// downloads); their journaled links still count as masters via the legacy
+// host lists in database/server.
+var MasterHosts = []string{"Uploadg"}
 
 // Source is one machine-download extractor the processor may use.
 type Source struct {

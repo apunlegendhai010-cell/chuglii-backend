@@ -346,16 +346,27 @@ func TestOrigridRetiredFromActiveMasters(t *testing.T) {
 	if !IsMasterHost("Origrid") {
 		t.Fatalf("Origrid must still be recognized as a legacy master host")
 	}
-	for _, want := range []string{"Uploadg", "Hxfile"} {
-		found := false
+}
+
+// TestHxfileFreeDLRetiredFromActiveMasters pins the 2026-12-16 decision:
+// both upload fine but their free downloads are captcha-gated (Hxfile
+// reCAPTCHA; FreeDL hCaptcha + ad-gate + API direct links disabled), so they
+// are upload-only redundancy with no machine download. Removed from the
+// active upload set; historical journal links stay master-only
+// (IsMasterHost true) so they can never leak into playback upload_links.
+func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
+	for _, retired := range []string{"Hxfile", "FreeDL"} {
 		for _, h := range MasterHosts {
-			if h == want {
-				found = true
+			if h == retired {
+				t.Fatalf("%s must not be in the active MasterHosts upload set", retired)
 			}
 		}
-		if !found {
-			t.Fatalf("active MasterHosts missing %s: %v", want, MasterHosts)
+		if !IsMasterHost(retired) {
+			t.Fatalf("%s must still be recognized as a legacy master host", retired)
 		}
+	}
+	if len(MasterHosts) != 1 || MasterHosts[0] != "Uploadg" {
+		t.Fatalf("Uploadg must be the only active master host, got %v", MasterHosts)
 	}
 }
 
