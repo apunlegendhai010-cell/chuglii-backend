@@ -23,6 +23,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/teacat/chaturbate-dvr/internal"
 	"time"
 )
 
@@ -92,6 +94,15 @@ func verifyDownloadedFile(path, expectedHash string) error {
 	if expectedHash == "" {
 		return nil
 	}
+	// The pipeline's file_hash is internal.FastFileHash (sha256 of first 64KB +
+	// last 64KB + file size — see channel/pipeline.go), NOT a full-file sha256.
+	// Real recordings therefore always mismatched a full-file sha256 here
+	// (observed live: every node-6 job failed "sha256 mismatch" while the
+	// Uploadg copy was intact). Compare the fast hash first; fall back to full
+	// sha256 for callers/tests that pass a real sha256.
+	if got, ferr := internal.FastFileHash(path); ferr == nil && strings.EqualFold(got, expectedHash) {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -101,9 +112,9 @@ func verifyDownloadedFile(path, expectedHash string) error {
 	if _, err := io.Copy(h, f); err != nil {
 		return err
 	}
-	got := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(got, expectedHash) {
-		return fmt.Errorf("sha256 mismatch: got %s want %s", got[:16], expectedHash[:minInt(16, len(expectedHash))])
+	full := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(full, expectedHash) {
+		return fmt.Errorf("hash mismatch: got %s want %s", full[:16], expectedHash[:minInt(16, len(expectedHash))])
 	}
 	return nil
 }

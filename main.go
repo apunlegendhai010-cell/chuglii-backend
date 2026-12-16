@@ -699,9 +699,14 @@ func start(c *cli.Context) error {
 	fmt.Printf("[startup] upload concurrency (VM-sized, %d vCPU): %d files max, %d/%d per host (GoFile/other), %d retry workers, %d pipelines/channel\n",
 		runtime.NumCPU(), uploadSem, goFile, other, retryW, pipelineW)
 
+	processorMode := c.Bool("processor-mode") || strings.EqualFold(os.Getenv("PROCESSOR_MODE"), "true")
+
 	// Refresh cookies from the site before loading settings so every start
 	// begins with fresh cookies (best-effort; requires Python + curl_cffi).
-	if c.Bool("refresh-cookies") {
+	// The processing node never talks to the recording site, so running the
+	// Python cookie scripts there only produced missing-dependency errors
+	// (curl_cffi / playwright) in the node-6 logs.
+	if c.Bool("refresh-cookies") && !processorMode {
 		refreshCookies()
 	}
 
@@ -737,7 +742,7 @@ func start(c *cli.Context) error {
 	// claims processing_queue jobs, downloads the master copy from the
 	// archive hosts, processes it with ffmpeg and uploads it to every
 	// playback video host.
-	if c.Bool("processor-mode") || strings.EqualFold(os.Getenv("PROCESSOR_MODE"), "true") {
+	if processorMode {
 		return runProcessorNode(c)
 	}
 

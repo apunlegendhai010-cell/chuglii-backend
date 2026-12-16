@@ -163,3 +163,19 @@ Hardware constraint: recording and processing run on GitHub Windows runners with
 Current `DISABLED_UPLOAD_HOSTS`: `AnonMP4,FileDitch,VOE.sx` — playback fan-out is
 back to 10 hosts: GoFile, Vidara, PeeStream, Uqload, DoodStream, LuluStream, Mixdrop,
 VikingFile, Streamain, AsiaStream.
+
+## Node-6 log fixes (2026-12-16, run 49748861153)
+
+- **Master download hash mismatch (every real job failed).** `recordings`/queue
+  `file_hash` is `internal.FastFileHash` (sha256 of first 64KB + last 64KB + size), but
+  `processnode.verifyDownloadedFile` compared the downloaded file's full-file sha256
+  against it → always mismatched. Now compares FastFileHash first (full sha256 kept as
+  a fallback for callers that pass one).
+- **Cookie script errors in processor boot** (`curl_cffi`/`playwright` missing) — the
+  processor never uses recording-site cookies; `main.go` now skips `refreshCookies()` in
+  processor mode and `processor.yml` sets `REFRESH_COOKIES=false`.
+- **VOE.sx re-enabled** with the new key (verified live upload →
+  https://voe.sx/fbg5dfj3f9so). Key updated in `backend/.env`, GitHub `VOESX_API_KEY`
+  + `MINI_ENV` secrets on all 6 node repos, and the central Supabase
+  `upload_host_keys` store (`voesx=[{key}]`).
+  `DISABLED_UPLOAD_HOSTS` is now `AnonMP4,FileDitch` (only hosts that are truly dead).
