@@ -282,7 +282,7 @@ func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, erro
 			continue
 		}
 		switch r.Host {
-		case "Uploadg", "Origrid", "Hxfile":
+		case "Uploadg", "Origrid", "Hxfile", "FreeDL":
 			if _, exists := out[r.Host]; !exists {
 				out[r.Host] = r.Link
 			}

@@ -48,6 +48,7 @@ jobs:
       UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
       ORIGRID_API_KEY: ${{ secrets.ORIGRID_API_KEY }}
       HXFILE_API_KEY: ${{ secrets.HXFILE_API_KEY }}
+      FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
       VOESX_API_KEY: ${{ secrets.VOESX_API_KEY }}
 
     steps:

@@ -36,7 +36,7 @@ import (
 // MasterHosts mirrors uploader.MasterHosts (kept as a literal so the
 // processor package does not import the uploader's key-dependent init paths
 // in tests).
-var MasterHosts = []string{"Uploadg", "Hxfile"}
+var MasterHosts = []string{"Uploadg", "Hxfile", "FreeDL"}
 
 // Source is one machine-download extractor the processor may use.
 type Source struct {

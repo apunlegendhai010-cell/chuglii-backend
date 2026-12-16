@@ -111,6 +111,11 @@ jobs:
       # Comma-separated upload hosts to never attempt this run (backed by the
       # DISABLED_UPLOAD_HOSTS deadlist feature in main.go).
       DISABLED_UPLOAD_HOSTS: ${{ secrets.DISABLED_UPLOAD_HOSTS }}
+      # Master-archive tier (journal-only links; recording nodes upload to
+      # these at stageUploadMasters). FreeDL joins Uploadg + Hxfile.
+      UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
+      HXFILE_API_KEY: ${{ secrets.HXFILE_API_KEY }}
+      FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
 
     steps:
       - uses: actions/checkout@v5

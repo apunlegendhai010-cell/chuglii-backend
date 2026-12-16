@@ -34,10 +34,10 @@ const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 // downloadMasterURLs is the preference order for pulling a recording back
 // from the master archives. Origrid is the legacy token page (/dl/<token>);
 // Uploadg is the permanent primary (share-gate proof-of-work + download
-// ticket); Hxfile is a best-effort fallback (its free download page is
-// reCAPTCHA-gated on some files, in which case it returns a clear error and
-// the next master host is tried).
-var downloadMasterURLs = []string{"Origrid", "Uploadg", "Hxfile"}
+// ticket); FreeDL and Hxfile are SibSoft fallbacks (their free download
+// pages run the op=download2 form; reCAPTCHA-gated files return a clear
+// error and the next master host is tried).
+var downloadMasterURLs = []string{"Origrid", "Uploadg", "FreeDL", "Hxfile"}
 
 // DownloadMaster downloads a recording from one of its master-archive links
 // into dest (a file path). When expectedHash is non-empty the downloaded
@@ -62,6 +62,8 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 			err = downloadOrigrid(ctx, link, part, logf)
 		case "Uploadg":
 			err = downloadUploadg(ctx, link, filename, part, logf)
+		case "FreeDL":
+			err = downloadFreeDL(ctx, link, part, logf)
 		case "Hxfile":
 			err = downloadHxfile(ctx, link, part, logf)
 		}
@@ -695,13 +697,14 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 	return f.Close()
 }
 
-// ── Hxfile ──────────────────────────────────────────────────────────────────
+// ── SibSoft master downloads (FreeDL, Hxfile) ───────────────────────────────
 //
-// Hxfile is a SibSoft XFileSharing site. Free downloads work through a form:
-// GET the share page → POST op=download2 + id + rand → either a direct media
-// response or a second page that requires a wait + reCAPTCHA. When the site
-// asks for reCAPTCHA the downloader returns a clear permanent error so the
-// caller skips to the next master host instead of hanging.
+// FreeDL (freedl.ink) and Hxfile (hxfile.co) are SibSoft XFileSharing
+// sites. Free downloads work through a form: GET the share page → POST
+// op=download2 + id + rand → either a direct media response or a second
+// page that requires a wait + reCAPTCHA. When the site asks for reCAPTCHA
+// the downloader returns a clear permanent error so the caller skips to the
+// next master host instead of hanging.
 
 var (
 	hxInputRe  = regexp.MustCompile(`(?is)<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["']`)
@@ -722,17 +725,31 @@ func hxParseInputs(html []byte) map[string]string {
 	return vals
 }
 
+// downloadFreeDL pulls a master copy from freedl.ink via the shared SibSoft
+// flow. FreeDL is preferred over Hxfile (10 GB per-file cap vs 2024 MB, and
+// 180-day retention with no reCAPTCHA observed on its download pages).
+func downloadFreeDL(ctx context.Context, pageURL, dest string, logf func(string, ...any)) error {
+	return downloadSibSoft(ctx, "https://freedl.ink/", pageURL, dest, "FreeDL", logf)
+}
+
 func downloadHxfile(ctx context.Context, pageURL, dest string, logf func(string, ...any)) error {
+	return downloadSibSoft(ctx, "https://hxfile.co/", pageURL, dest, "Hxfile", logf)
+}
+
+// downloadSibSoft is the shared SibSoft XFileSharing free-download flow used
+// by the FreeDL and Hxfile master hosts. siteBase is only used for the
+// initial Referer; pageURL is the file page (host/<code>.html).
+func downloadSibSoft(ctx context.Context, siteBase, pageURL, dest, label string, logf func(string, ...any)) error {
 	pageURL = strings.TrimSpace(pageURL)
 	if !strings.HasPrefix(pageURL, "http") {
-		return fmt.Errorf("hxfile: unrecognized link %s", pageURL)
+		return fmt.Errorf("%s: unrecognized link %s", strings.ToLower(label), pageURL)
 	}
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, Timeout: 60 * time.Second}
 	ua := map[string]string{
 		"User-Agent": browserUA,
 		"Accept":     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-		"Referer":    "https://hxfile.co/",
+		"Referer":    siteBase,
 	}
 	resp, html, err := func() (*http.Response, []byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
@@ -751,14 +768,17 @@ func downloadHxfile(ctx context.Context, pageURL, dest string, logf func(string,
 		return resp, b, nil
 	}()
 	if err != nil {
-		return fmt.Errorf("hxfile page: %w", err)
+		return fmt.Errorf("%s page: %w", strings.ToLower(label), err)
 	}
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("hxfile page HTTP %d", resp.StatusCode)
+		return fmt.Errorf("%s page HTTP %d", strings.ToLower(label), resp.StatusCode)
 	}
+	// Hosts redirect their file pages to mirror domains (freedl.ink →
+	// frdl.hk). The download form lives on the FINAL url, so POST there.
+	pageURL = resp.Request.URL.String()
 	vals := hxParseInputs(html)
 	if vals["id"] == "" || vals["rand"] == "" {
-		return fmt.Errorf("hxfile page has no download form")
+		return fmt.Errorf("%s page has no download form", strings.ToLower(label))
 	}
 	form := url.Values{}
 	form.Set("op", "download2")
@@ -781,7 +801,7 @@ func downloadHxfile(ctx context.Context, pageURL, dest string, logf func(string,
 	dlClient := &http.Client{Jar: jar, Timeout: 0}
 	dresp, err := dlClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("hxfile post: %w", err)
+		return fmt.Errorf("%s post: %w", strings.ToLower(label), err)
 	}
 	defer dresp.Body.Close()
 	ct := strings.ToLower(dresp.Header.Get("Content-Type"))
@@ -791,29 +811,30 @@ func downloadHxfile(ctx context.Context, pageURL, dest string, logf func(string,
 			return err
 		}
 		if err := writeStreamToFile(dresp.Body, dest); err != nil {
-			return fmt.Errorf("hxfile stream: %w", err)
+			return fmt.Errorf("%s stream: %w", strings.ToLower(label), err)
 		}
-		logf("processing: Hxfile download complete (%s)", ct)
+		logf("processing: %s download complete (%s)", label, ct)
 		return nil
 	}
 	if dresp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(dresp.Body, 4096))
-		return fmt.Errorf("hxfile download HTTP %d: %s", dresp.StatusCode, snippet(b))
+		return fmt.Errorf("%s download HTTP %d: %s", strings.ToLower(label), dresp.StatusCode, snippet(b))
 	}
 	body, _ := io.ReadAll(io.LimitReader(dresp.Body, 2<<20))
 	lower := strings.ToLower(string(body))
-	if strings.Contains(lower, "g-recaptcha") || strings.Contains(lower, "wrong captcha") || strings.Contains(lower, "recaptcha") {
-		return fmt.Errorf("hxfile requires reCAPTCHA for free downloads — not machine-downloadable (use the Uploadg master)")
+	if strings.Contains(lower, "g-recaptcha") || strings.Contains(lower, "wrong captcha") ||
+		strings.Contains(lower, "recaptcha") || strings.Contains(lower, "hcaptcha") {
+		return fmt.Errorf("%s requires reCAPTCHA for free downloads — not machine-downloadable (use the Uploadg master)", label)
 	}
 	if m := hxDirectRe.FindSubmatch(body); len(m) >= 2 {
 		direct := strings.ReplaceAll(string(m[1]), "&amp;", "&")
-		logf("processing: Hxfile direct link found, downloading")
+		logf("processing: %s direct link found, downloading", label)
 		return resumableStream(ctx, &http.Client{Jar: jar, Timeout: 0}, direct, dest, map[string]string{
 			"User-Agent": browserUA,
 			"Referer":    pageURL,
-		}, logf, "Hxfile")
+		}, logf, label)
 	}
-	return fmt.Errorf("hxfile: download page did not yield a file or direct link")
+	return fmt.Errorf("%s: download page did not yield a file or direct link", strings.ToLower(label))
 }
 
 // streamToFile downloads url into dest with optional extra headers.

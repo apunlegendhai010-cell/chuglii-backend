@@ -1911,7 +1911,7 @@ func DeleteJournalByHash(fileHash string) error {
 // because the uploader package imports server). Master links stay journal-only.
 func isMasterArchiveHost(host string) bool {
 	switch host {
-	case "Uploadg", "Origrid", "Hxfile":
+	case "Uploadg", "Origrid", "Hxfile", "FreeDL":
 		return true
 	}
 	return false

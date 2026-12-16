@@ -2034,7 +2034,7 @@ func (c *Client) GetJournalMasterSuccessesFor(filenames []string) ([]UploadJourn
 	entries := make([]UploadJournal, 0, len(filenames))
 	// Mirrors uploader.MasterHosts (literal — importing the uploader here
 	// would drag its key-dependent init paths into every database test).
-	hostIn := joinEscaped([]string{"Uploadg", "Origrid", "Hxfile"})
+	hostIn := joinEscaped([]string{"Uploadg", "Origrid", "Hxfile", "FreeDL"})
 	for start := 0; start < len(filenames); start += releaseBatchSize {
 		end := start + releaseBatchSize
 		if end > len(filenames) {

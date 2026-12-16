@@ -24,13 +24,14 @@ import (
 // MasterHosts lists the ACTIVE archive-tier hosts we upload to, in
 // preference order: Uploadg (999 TB, never expires — verified
 // expires_at=null), Hxfile (unlimited storage, files expire after 180 days
-// inactivity; 2024 MB per-file cap).
+// inactivity; 2024 MB per-file cap), FreeDL (unlimited storage, files kept
+// 180 days even with 0 downloads; 10 GB per-file cap).
 //
 // Origrid was REMOVED from the active tier (2026-12-16): its free plan caps
 // storage at 50 GB, which the fleet filled almost immediately. Its existing
 // journaled links are still treated as masters (LegacyMasterHosts) so old
 // archive pages never leak into recordings.links / the site player.
-var MasterHosts = []string{"Uploadg", "Hxfile"}
+var MasterHosts = []string{"Uploadg", "Hxfile", "FreeDL"}
 
 // LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
 // anymore, but their existing journal links remain master-only.
@@ -57,6 +58,14 @@ func IsMasterHost(host string) bool { return masterHostSet[host] }
 // let oversized files fail instead of being skipped for this host).
 const hxfileMaxFileSize = 2024 * 1024 * 1024
 
+// masterFileSizeCaps maps master hosts to their free per-file caps. Files
+// larger than the cap are SKIPPED for that host (per-file skip, not a
+// failure — the other masters still receive the copy).
+var masterFileSizeCaps = map[string]int64{
+	"Hxfile": hxfileMaxFileSize,
+	"FreeDL": freedlMaxFileSize,
+}
+
 // MastersUploader uploads one file to every configured archive host in
 // parallel and returns per-host results. Failures are per-host: an archive
 // host being down never blocks the recording (the playback fan-out already
@@ -64,6 +73,7 @@ const hxfileMaxFileSize = 2024 * 1024 * 1024
 type MastersUploader struct {
 	uploadg   *UploadgUploader
 	hxfile    *HxfileUploader
+	freedl    *FreedlUploader
 	available map[string]uploaderFunc
 	once      sync.Once
 }
@@ -73,6 +83,7 @@ func NewMastersUploader() *MastersUploader {
 	return &MastersUploader{
 		uploadg: NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
 		hxfile:  NewHxfileUploader(),
+		freedl:  NewFreedlUploader(),
 	}
 }
 
@@ -85,6 +96,9 @@ func (m *MastersUploader) AvailableMasters() []string {
 		}
 		if m.hxfile.keys.count() > 0 {
 			m.available["Hxfile"] = m.hxfile.UploadWithProgress
+		}
+		if m.freedl.keys.count() > 0 {
+			m.available["FreeDL"] = m.freedl.UploadWithProgress
 		}
 	})
 	out := make([]string, 0, len(m.available))
@@ -118,11 +132,12 @@ func (m *MastersUploader) UploadTo(filePath string, hosts []string) []UploadResu
 		wg.Add(1)
 		go func(i int, host string, fn uploaderFunc) {
 			defer wg.Done()
-			// Hxfile's 2024 MB free cap: per-file skip, not a failure.
-			if host == "Hxfile" {
-				if fi, err := os.Stat(filePath); err == nil && fi.Size() > hxfileMaxFileSize {
+			// Per-file free caps (Hxfile 2024 MB, FreeDL 10 GB): per-file
+			// skip, not a failure — the other masters still receive it.
+			if cap, ok := masterFileSizeCaps[host]; ok {
+				if fi, err := os.Stat(filePath); err == nil && fi.Size() > cap {
 					results[i] = UploadResult{Host: host, Error: fmt.Errorf(
-						"skipped: file larger than Hxfile's 2024 MB free cap (%d bytes)", fi.Size())}
+						"skipped: file larger than %s's %d MB free cap (%d bytes)", host, cap/(1024*1024), fi.Size())}
 					return
 				}
 			}

@@ -253,3 +253,39 @@ connections (ASIASTREAM_CHUNKS), with automatic fallback to the direct POST —
 from this machine aggressive parallel chunks tripped Cloudflare's WAF, so
 concurrency is capped at 4 and every chunk failure falls back.
 
+
+---
+
+## FreeDL (freedl.ink) — implemented as third master host (2026-12-16)
+
+Picked from the "unlimited storage + ≥90d retention + no per-day upload cap" sweep
+(mirroruploadx.com catalogue + first-party ToS/FAQ sources). Candidates ruled out:
+BigWarp (owner announced shutdown on WJunction Nov 2025), Uqload (ToS contradicts
+its earn page on adult content), Vidara (400→800 files/day ramp), Ex-Load (45-day
+retention, partner-only uploads), Byse (expiry gated on traffic volume).
+
+**Verified live 2026-12-16** (real account key):
+- `/api/upload/server?key=` → status 200, node in full-action-URL shape
+  (`https://e3.urleecher.com/cgi-bin/upload.cgi?utype=reg&max_upload_filesize=`) + `sess_id`.
+- Real 2 MB multipart POST (key + sess_id + file_public=1) →
+  `[{"file_code":"...","file_status":"OK"}]` → link `https://freedl.ink/<code>.html`.
+  Smaller than 1 MB is rejected ("We accept minimum file size is 1MB") — irrelevant
+  for recordings.
+- File page 302s to the `frdl.hk` mirror; the download form lives there.
+
+**Retention** (their ToS): unlimited storage, files kept **180 days even with 0
+downloads** — same inactivity clock as Hxfile; master-keeper now touches FreeDL
+journal links too.
+
+**Download caveat (verified live):** free downloads run a **60 s countdown +
+hCaptcha** — guest flow AND account-cookie flow (tested with the API `sess_id` as
+`xfss`). NOT machine-downloadable on the free tier. Same fleet status as Hxfile:
+upload-only redundancy master; the processor's `downloadSibSoft` flow detects the
+captcha and errors fast so the download order (Origrid → Uploadg → FreeDL →
+Hxfile) skips it. Premium ($8.95/30d) advertises "no waiting time" — buying it
+would make FreeDL a real machine-download fallback.
+
+**Code:** `uploader/freedl.go` (SibSoft API flow, `FREEDL_API_KEY`, key rotation
+supported), wired into `MasterHosts` + `masterFileSizeCaps` (10 GB/file) +
+journal host lists (processing_queue, supabase, server/db, processor) +
+`downloadMasterURLs`. Secrets set on node-1…node-6 + chuglii-backend.

@@ -206,6 +206,90 @@ func TestHxfileUploadEndToEnd(t *testing.T) {
 	}
 }
 
+// TestFreeDLUploadEndToEnd pins the SibSoft flow for freedl.ink:
+// /api/upload/server returns node + sess_id, the multipart POST carries
+// key+sess_id, and the link is freedl.ink/<code>.html.
+func TestFreeDLUploadEndToEnd(t *testing.T) {
+	oldBase, oldEnv := freedlAPIBase, os.Getenv("FREEDL_API_KEY")
+	t.Cleanup(func() { freedlAPIBase = oldBase; os.Setenv("FREEDL_API_KEY", oldEnv) })
+	os.Setenv("FREEDL_API_KEY", "unit-test-key")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/api/upload/server"):
+			if r.URL.Query().Get("key") != "unit-test-key" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"msg":"Invalid key","status":403}`))
+				return
+			}
+			// freedl.ink's anon form uses the full-action-URL shape; the
+			// uploader must POST to it as-is.
+			_, _ = w.Write([]byte(`{"msg":"OK","status":200,"result":"http://` + r.Host + `/cgi-bin/upload.cgi?upload_type=file&utype=anon","sess_id":"sessfdl"}`))
+		case strings.HasSuffix(r.URL.Path, "/upload.cgi"):
+			if err := r.ParseMultipartForm(1 << 20); err == nil {
+				if got := r.FormValue("sess_id"); got != "sessfdl" {
+					t.Errorf("sess_id = %q, want sessfdl", got)
+				}
+				if got := r.FormValue("file_public"); got != "1" {
+					t.Errorf("file_public = %q, want 1", got)
+				}
+			}
+			_, _ = w.Write([]byte(`[{"file_code":"fdl9k2m1","file_status":"OK"}]`))
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	freedlAPIBase = upstream.URL + "/api"
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "master.mp4")
+	if err := os.WriteFile(p, []byte("fake video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewFreedlUploader()
+	link, err := u.Upload(p)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if link != "https://freedl.ink/fdl9k2m1.html" {
+		t.Fatalf("link = %q, want freedl.ink/<code>.html", link)
+	}
+}
+
+// TestFreeDLNoKeyFailsFast: no env key → immediate, non-retried error.
+func TestFreeDLNoKeyFailsFast(t *testing.T) {
+	oldEnv := os.Getenv("FREEDL_API_KEY")
+	t.Cleanup(func() { os.Setenv("FREEDL_API_KEY", oldEnv) })
+	os.Unsetenv("FREEDL_API_KEY")
+
+	u := NewFreedlUploader()
+	_, err := u.Upload(filepath.Join(t.TempDir(), "x.mp4"))
+	if err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("expected not-configured error, got %v", err)
+	}
+}
+
+// TestMasterFileSizeCaps pins the per-host free per-file caps the UploadTo
+// gate uses: Hxfile 2024 MB (observed live) and FreeDL 10 GB (their ToS).
+// Adding a master host without a cap entry is fine (uncapped), but a cap
+// entry for a non-master host is a bug.
+func TestMasterFileSizeCaps(t *testing.T) {
+	if freedlMaxFileSize != 10*1024*1024*1024 {
+		t.Fatalf("freedlMaxFileSize = %d, want 10 GiB", freedlMaxFileSize)
+	}
+	if hxfileMaxFileSize != 2024*1024*1024 {
+		t.Fatalf("hxfileMaxFileSize = %d, want 2024 MiB", hxfileMaxFileSize)
+	}
+	for host := range masterFileSizeCaps {
+		if !IsMasterHost(host) {
+			t.Fatalf("masterFileSizeCaps has non-master host %q", host)
+		}
+	}
+}
+
 // TestHxfileNoKeyFailsFast: no env key → immediate, non-retried error.
 func TestHxfileNoKeyFailsFast(t *testing.T) {
 	oldEnv := os.Getenv("HXFILE_API_KEY")
