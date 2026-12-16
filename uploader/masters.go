@@ -21,14 +21,27 @@ import (
 // the copies alive. Its €18/TB permanent plan remains an option if the
 // tier ever needs a third host.
 
-// MasterHosts lists the archive-tier host names in preference order:
-// Uploadg (never expires — verified expires_at=null), Origrid (90 days,
-// never-expire after the Contributor ramp), Hxfile (180 days inactivity).
-var MasterHosts = []string{"Uploadg", "Origrid", "Hxfile"}
+// MasterHosts lists the ACTIVE archive-tier hosts we upload to, in
+// preference order: Uploadg (999 TB, never expires — verified
+// expires_at=null), Hxfile (unlimited storage, files expire after 180 days
+// inactivity; 2024 MB per-file cap).
+//
+// Origrid was REMOVED from the active tier (2026-12-16): its free plan caps
+// storage at 50 GB, which the fleet filled almost immediately. Its existing
+// journaled links are still treated as masters (LegacyMasterHosts) so old
+// archive pages never leak into recordings.links / the site player.
+var MasterHosts = []string{"Uploadg", "Hxfile"}
+
+// LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
+// anymore, but their existing journal links remain master-only.
+var LegacyMasterHosts = []string{"Origrid"}
 
 var masterHostSet = func() map[string]bool {
 	m := map[string]bool{}
 	for _, h := range MasterHosts {
+		m[h] = true
+	}
+	for _, h := range LegacyMasterHosts {
 		m[h] = true
 	}
 	return m
@@ -50,7 +63,6 @@ const hxfileMaxFileSize = 2024 * 1024 * 1024
 // succeeded by the time this runs) and never disables video hosts.
 type MastersUploader struct {
 	uploadg   *UploadgUploader
-	origrid   *OrigridUploader
 	hxfile    *HxfileUploader
 	available map[string]uploaderFunc
 	once      sync.Once
@@ -60,7 +72,6 @@ type MastersUploader struct {
 func NewMastersUploader() *MastersUploader {
 	return &MastersUploader{
 		uploadg: NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
-		origrid: NewOrigridUploader(os.Getenv("ORIGRID_API_KEY")),
 		hxfile:  NewHxfileUploader(),
 	}
 }
@@ -71,9 +82,6 @@ func (m *MastersUploader) AvailableMasters() []string {
 		m.available = map[string]uploaderFunc{}
 		if m.uploadg.token != "" {
 			m.available["Uploadg"] = m.uploadg.UploadWithProgress
-		}
-		if m.origrid.token != "" {
-			m.available["Origrid"] = m.origrid.UploadWithProgress
 		}
 		if m.hxfile.keys.count() > 0 {
 			m.available["Hxfile"] = m.hxfile.UploadWithProgress

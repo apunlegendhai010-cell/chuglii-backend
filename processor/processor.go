@@ -36,7 +36,7 @@ import (
 // MasterHosts mirrors uploader.MasterHosts (kept as a literal so the
 // processor package does not import the uploader's key-dependent init paths
 // in tests).
-var MasterHosts = []string{"Uploadg", "Origrid", "Hxfile"}
+var MasterHosts = []string{"Uploadg", "Hxfile"}
 
 // Source is one machine-download extractor the processor may use.
 type Source struct {
@@ -187,10 +187,10 @@ func New(cfg Config) *Processor {
 		cfg.ScanDepth = 500
 	}
 	return &Processor{
-		Cfg:     cfg,
+		Cfg:      cfg,
 		Registry: KnownSources(),
-		stopCh:  make(chan struct{}),
-		stopped: make(chan struct{}),
+		stopCh:   make(chan struct{}),
+		stopped:  make(chan struct{}),
 	}
 }
 

@@ -248,3 +248,29 @@ func sha256Sum(b []byte) string {
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// TestOrigridRetiredFromActiveMasters pins the 2026-12-16 decision: Origrid's
+// 50 GB free-plan cap made it unusable as an archive host, so it is no longer
+// in the active upload set — but its historical journal links stay master-only
+// (IsMasterHost true) so they can never leak into playback upload_links.
+func TestOrigridRetiredFromActiveMasters(t *testing.T) {
+	for _, h := range MasterHosts {
+		if h == "Origrid" {
+			t.Fatalf("Origrid must not be in the active MasterHosts upload set")
+		}
+	}
+	if !IsMasterHost("Origrid") {
+		t.Fatalf("Origrid must still be recognized as a legacy master host")
+	}
+	for _, want := range []string{"Uploadg", "Hxfile"} {
+		found := false
+		for _, h := range MasterHosts {
+			if h == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("active MasterHosts missing %s: %v", want, MasterHosts)
+		}
+	}
+}

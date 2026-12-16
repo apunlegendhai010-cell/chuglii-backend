@@ -133,3 +133,12 @@ Hardware constraint: recording and processing run on GitHub Windows runners with
 - **Dead playback hosts disabled** via `DISABLED_UPLOAD_HOSTS` secret on all node repos:
   `AnonMP4,FileDitch,AsiaStream,Streamain,VOE.sx` (zero journal successes in 24 h; VOE
   keys exhausted since 2026-12-07, AsiaStream/Streamain never succeeded).
+
+## Active master tier (2026-12-16)
+
+- **Active masters: Uploadg + Hxfile** — unlimited storage (Uploadg 999 TB never-expiring;
+  Hxfile unlimited storage, 180-day inactivity window, 2024 MB per-file cap).
+- **Origrid retired from the active tier** — free plan capped at 50 GB, filled
+  immediately. `LegacyMasterHosts = ["Origrid"]` keeps its existing journal links
+  master-only (never shown as playback links) and the processor can still download
+  legacy Origrid queue entries; new recordings no longer upload there.
