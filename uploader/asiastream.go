@@ -51,6 +51,10 @@ var (
 	asiaStreamEmbedBase = "https://streamasia.live"
 )
 
+// asiaStreamDirectLimit: files above this size use the chunked transcode upload
+// because Cloudflare rejects proxied request bodies over 100 MB with 413.
+const asiaStreamDirectLimit = 90 << 20
+
 // AsiaStreamUploader uploads files to asiastreampro.com.
 //
 // Provisioning is env-only (ASIASTREAM_API_KEY, single key or comma-separated
@@ -131,9 +135,18 @@ func (u *AsiaStreamUploader) UploadWithProgress(filePath string, progress Progre
 			time.Sleep(uploadBackoff(attempt-2, lastErr))
 		}
 
+		// Cloudflare fronts asiastreampro.com and rejects any proxied request
+		// body over 100 MB with 413, so files above the direct limit must use
+		// the chunked transcode path even when ASIASTREAM_CHUNKS is unset.
+		useChunked := u.chunks > 1
+		if !useChunked {
+			if fi, serr := os.Stat(filePath); serr == nil && fi.Size() > asiaStreamDirectLimit {
+				useChunked = true
+			}
+		}
 		var link string
 		var err error
-		if u.chunks > 1 {
+		if useChunked {
 			link, err = u.uploadChunked(filePath, u.keys.current(), wrapped)
 			if err != nil {
 				// Chunked path failed (WAF, rate limit, missing chunk) —
@@ -340,6 +353,19 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 	}
 	close(jobs)
 
+	// Chunks are stored per upload node (eu2/nl1/...): an unpinned upload
+	// spreads chunks across nodes and /upload-finalize then reports
+	// "Missing chunks: found N/M" because it only sees one node's store
+	// (verified live 2026-12-16). Send chunk 0 alone first to learn the node
+	// from X-Asia-Upload-Node, then pin every remaining chunk and the
+	// finalize call to that node via X-Preferred-Worker.
+	first := <-jobs
+	node, err := u.sendChunk(key, videoID, first.index, totalChunks, first.data, perChunk, "")
+	if err != nil {
+		return "", fmt.Errorf("chunked upload failed: %w", err)
+	}
+	pinnedNode = node
+
 	var firstErr error
 	var errMu sync.Mutex
 	workers := u.chunks
@@ -352,7 +378,7 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				node, err := u.sendChunk(key, videoID, job.index, totalChunks, job.data, perChunk)
+				_, err := u.sendChunk(key, videoID, job.index, totalChunks, job.data, perChunk, pinnedNode)
 				if err != nil {
 					errMu.Lock()
 					if firstErr == nil {
@@ -361,11 +387,6 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 					errMu.Unlock()
 					return
 				}
-				errMu.Lock()
-				if pinnedNode == "" && node != "" {
-					pinnedNode = node
-				}
-				errMu.Unlock()
 			}
 		}()
 	}
@@ -374,7 +395,7 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 		return "", fmt.Errorf("chunked upload failed: %w", firstErr)
 	}
 
-	return u.finalizeChunked(key, videoID, totalChunks, filePath)
+	return u.finalizeChunked(key, videoID, totalChunks, filePath, pinnedNode)
 }
 
 // sendChunk posts one chunk; returns the X-Asia-Upload-Node header value for
@@ -382,7 +403,7 @@ func (u *AsiaStreamUploader) uploadChunked(filePath, key string, progress Progre
 // was not always present during live testing). The chunk bytes are already in
 // memory (8 MB), so the multipart body is built from the buffer instead of
 // streaming from disk.
-func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks int, data []byte, onBytes func(int64)) (string, error) {
+func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks int, data []byte, onBytes func(int64), preferredNode string) (string, error) {
 	var buf bytes.Buffer
 	body, contentType, err := multipartBuffer(
 		map[string]string{
@@ -405,6 +426,9 @@ func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks i
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-API-Key", key)
 	req.Header.Set("Referer", "https://asiastreampro.com/")
+	if preferredNode != "" {
+		req.Header.Set("X-Preferred-Worker", preferredNode)
+	}
 	req.ContentLength = int64(buf.Len())
 
 	resp, err := u.client.Do(req)
@@ -440,7 +464,7 @@ func (u *AsiaStreamUploader) sendChunk(key, videoID string, index, totalChunks i
 }
 
 // finalizeChunked tells the server to assemble the chunks.
-func (u *AsiaStreamUploader) finalizeChunked(key, videoID string, totalChunks int, filePath string) (string, error) {
+func (u *AsiaStreamUploader) finalizeChunked(key, videoID string, totalChunks int, filePath, preferredNode string) (string, error) {
 	payload, err := json.Marshal(map[string]interface{}{
 		"videoId":     videoID,
 		"totalChunks": totalChunks,
@@ -460,6 +484,9 @@ func (u *AsiaStreamUploader) finalizeChunked(key, videoID string, totalChunks in
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", key)
 	req.Header.Set("Referer", "https://asiastreampro.com/")
+	if preferredNode != "" {
+		req.Header.Set("X-Preferred-Worker", preferredNode)
+	}
 	req.ContentLength = int64(len(payload))
 
 	resp, err := u.client.Do(req)

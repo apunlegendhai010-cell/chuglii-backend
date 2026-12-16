@@ -142,3 +142,24 @@ Hardware constraint: recording and processing run on GitHub Windows runners with
   immediately. `LegacyMasterHosts = ["Origrid"]` keeps its existing journal links
   master-only (never shown as playback links) and the processor can still download
   legacy Origrid queue entries; new recordings no longer upload there.
+
+## Disabled-host triage (2026-12-16)
+
+- **Streamain — FIXED, re-enabled.** Multi-chunk uploads were rejected ("You cannot
+  upload files of this type."): the Dropzone `dzuuid` field was missing, so Streamain
+  stored each 10 MiB chunk as its own file instead of grouping them. Added a random
+  per-upload `dzuuid`; verified live with a 111 MB video (one assembled file).
+- **AsiaStream — FIXED, re-enabled.** Direct uploads >100 MB hit Cloudflare 413;
+  chunked uploads failed at finalize with "Missing chunks" because chunks were spread
+  across upload nodes (eu2/nl1). Now chunk 0 is sent first to learn the node and all
+  remaining chunks + finalize are pinned with `X-Preferred-Worker`; files >90 MB
+  automatically use the chunked path. Verified live with a 19 MB 3-chunk upload.
+- **VOE.sx** — API now sits behind DDoS-Guard (challenge page); uploader keys are not
+  the problem. Needs a browser-challenge proxy to revive; stays disabled.
+- **AnonMP4** — origin returns Cloudflare 525 (down since Dec 15); stays disabled.
+- **FileDitch** — new.fileditch.com returns 403 "Uploads closed until further notice."
+  (site operator closed uploads); stays disabled.
+
+Current `DISABLED_UPLOAD_HOSTS`: `AnonMP4,FileDitch,VOE.sx` — playback fan-out is
+back to 10 hosts: GoFile, Vidara, PeeStream, Uqload, DoodStream, LuluStream, Mixdrop,
+VikingFile, Streamain, AsiaStream.

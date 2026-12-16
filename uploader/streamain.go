@@ -3,7 +3,9 @@ package uploader
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -210,6 +212,11 @@ func (u *StreamainUploader) fetchCSRF() (string, error) {
 // uploadChunks streams the file in sequential 10 MiB chunks exactly like the
 // shipped Dropzone client (no parallel chunk uploads are configured there).
 func (u *StreamainUploader) uploadChunks(filePath string, total int64, mime, csrf string, progress ProgressFunc) (string, error) {
+	// Dropzone sends a per-upload dzuuid with every chunk; Streamain's server
+	// groups chunks by it. Without it each 10 MiB chunk was stored as its own
+	// finished file (chunk 0 returned a file_link, chunk 1 was rejected with
+	// "You cannot upload files of this type." — verified live 2026-12-16).
+	uploadUID := streamainUploadUUID()
 	file, err := os.Open(filePath)
 	if err != nil {
 		return "", fmt.Errorf("open file: %w", err)
@@ -238,7 +245,7 @@ func (u *StreamainUploader) uploadChunks(filePath string, total int64, mime, csr
 		}
 
 		lastChunk := chunkIndex == totalChunks-1
-		etag, err := u.postChunkWithRetry(filename, mime, total, totalChunks, chunkIndex, offset, buf, csrf)
+		etag, err := u.postChunkWithRetry(uploadUID, filename, mime, total, totalChunks, chunkIndex, offset, buf, csrf)
 		if err != nil {
 			return "", err
 		}
@@ -269,7 +276,7 @@ func (u *StreamainUploader) uploadChunks(filePath string, total int64, mime, csr
 // postChunkWithRetry POSTs one chunk with retries. On the final chunk the
 // JSON body carries file_link; intermediate chunks just need HTTP 200.
 func (u *StreamainUploader) postChunkWithRetry(
-	filename, mime string,
+	uploadUID, filename, mime string,
 	total int64,
 	totalChunks, chunkIndex int,
 	offset int64,
@@ -295,6 +302,7 @@ func (u *StreamainUploader) postChunkWithRetry(
 			return "", fmt.Errorf("write chunk part: %w", err)
 		}
 		// Dropzone's chunk bookkeeping fields, same names the browser sends.
+		writer.WriteField("dzuuid", uploadUID)
 		writer.WriteField("dzchunkindex", fmt.Sprintf("%d", chunkIndex))
 		writer.WriteField("dztotalfilesize", fmt.Sprintf("%d", total))
 		writer.WriteField("dztotalchunkcount", fmt.Sprintf("%d", totalChunks))
@@ -386,4 +394,13 @@ func (u *StreamainUploader) postChunkWithRetry(
 // stored under in the cookie jar (the jar is keyed by host).
 func streamainCookieURL() *url.URL {
 	return &url.URL{Scheme: "https", Host: "streamain.com", Path: "/"}
+}
+
+// streamainUploadUUID returns a 32-hex Dropzone upload id (crypto/rand).
+func streamainUploadUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%032x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
