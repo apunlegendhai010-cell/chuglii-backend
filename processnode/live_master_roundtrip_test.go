@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/teacat/chaturbate-dvr/uploader"
@@ -73,8 +74,12 @@ func TestLiveMasterRoundtrip(t *testing.T) {
 		}
 		t.Logf("UPLOAD %s OK -> %s", host, link)
 
+		// The filename matters: Uploadg's /file-entries endpoint ignores the
+		// hash filter and returns the account's entries newest-first, so the
+		// downloader matches by recording filename. Passing "" would grab the
+		// newest entry in the whole account (a real recording).
 		dest := filepath.Join(dir, "dl_"+host+".mp4")
-		derr := DownloadMaster(context.Background(), map[string]string{host: link}, dest, "", wantHash, t.Logf)
+		derr := DownloadMaster(context.Background(), map[string]string{host: link}, dest, filepath.Base(local), wantHash, t.Logf)
 		if derr != nil {
 			// Captcha-gated free downloads are a documented skip, not a bug.
 			if isCaptchaGate(derr) {
@@ -97,17 +102,5 @@ func isCaptchaGate(err error) bool {
 	if err == nil {
 		return false
 	}
-	s := err.Error()
-	return containsAny(s, "captcha", "reCAPTCHA")
-}
-
-func containsAny(s string, subs ...string) bool {
-	for _, sub := range subs {
-		for i := 0; i+len(sub) <= len(s); i++ {
-			if s[i:i+len(sub)] == sub {
-				return true
-			}
-		}
-	}
-	return false
+	return strings.Contains(err.Error(), "not machine-downloadable")
 }

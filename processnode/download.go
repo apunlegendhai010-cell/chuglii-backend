@@ -794,8 +794,13 @@ func downloadSibSoft(ctx context.Context, siteBase, pageURL, dest, label string,
 	// frdl.hk). The download form lives on the FINAL url, so POST there.
 	pageURL = resp.Request.URL.String()
 	vals := hxParseInputs(html)
-	if vals["id"] == "" || vals["rand"] == "" {
+	if vals["id"] == "" {
 		return fmt.Errorf("%s page has no download form", strings.ToLower(label))
+	}
+	if vals["rand"] == "" {
+		// FreeDL fills rand/hash via JS after its createAds ad-gate call —
+		// an anti-bot design a plain HTTP client cannot pass.
+		return fmt.Errorf("%s download form is JS-populated (anti-bot gate) — not machine-downloadable", label)
 	}
 	form := url.Values{}
 	form.Set("op", "download2")
