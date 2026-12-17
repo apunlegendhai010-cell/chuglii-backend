@@ -242,22 +242,17 @@ func TestMastersUploadHostMath(t *testing.T) {
 	if !IsMasterHost("Uploadg") {
 		t.Fatalf("IsMasterHost(Uploadg) = false")
 	}
-	// PeeStream is a fan-out cold-copy master but MUST stay playback-classified:
-	// its journal rows are indistinguishable from its playback rows (same
-	// peeplayer.com/e/<code> link shape), so classifying it would let a playback
-	// success suppress the master upload and would make the processor's journal
-	// link recovery drop its genuine playback links.
-	if !masterFanoutContains("PeeStream") {
-		t.Fatalf("PeeStream must be in the MasterHosts fan-out")
-	}
-	if IsMasterHost("PeeStream") {
-		t.Fatalf("IsMasterHost(PeeStream) = true — its playback rows would be misclassified")
-	}
-	// StreamOrigin is a fan-out cold-copy master AND journal-classified: the
-	// fleet has no StreamOrigin playback stage, so its journal rows are
-	// exclusively master copies and dedup/reconcile classification is safe.
-	if !masterFanoutContains("StreamOrigin") || !IsMasterHost("StreamOrigin") {
-		t.Fatalf("StreamOrigin must be in the fan-out AND journal-classified")
+	// POLICY 2026-12-17: masters must be machine-downloadable. PeeStream and
+	// StreamOrigin failed the download test (login-gated /dl flow; no download
+	// endpoint) and were demoted to the playback fan-out — they must appear in
+	// NEITHER the master fan-out nor the journal classification.
+	for _, h := range []string{"PeeStream", "StreamOrigin"} {
+		if masterFanoutContains(h) {
+			t.Fatalf("%s must not be in the MasterHosts fan-out (not machine-downloadable)", h)
+		}
+		if IsMasterHost(h) {
+			t.Fatalf("IsMasterHost(%s) = true — demoted hosts stay playback-classified", h)
+		}
 	}
 	// Playback-only hosts must never be classified as masters.
 	for _, h := range []string{"GoFile", "DoodStream", "Vidara"} {
@@ -315,8 +310,8 @@ func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
 			t.Fatalf("%s must still be recognized as a legacy master host", retired)
 		}
 	}
-	if len(MasterHosts) != 3 || MasterHosts[0] != "Uploadg" || MasterHosts[1] != "PeeStream" || MasterHosts[2] != "StreamOrigin" {
-		t.Fatalf("active fan-out must be Uploadg + PeeStream + StreamOrigin, got %v", MasterHosts)
+	if len(MasterHosts) != 1 || MasterHosts[0] != "Uploadg" {
+		t.Fatalf("Uploadg must be the only active master host (machine-downloadable policy), got %v", MasterHosts)
 	}
 }
 

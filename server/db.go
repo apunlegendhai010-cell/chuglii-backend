@@ -1913,11 +1913,12 @@ func DeleteJournalByHash(fileHash string) error {
 // journal links can never leak into playback upload_links. PeeStream (fan-out
 // cold-copy master, 2026-12-17) is intentionally NOT here: its journal rows
 // are indistinguishable from its playback rows (same player link shape), and
-// a PeeStream embed is a valid player either way. StreamOrigin (cold-copy
-// master, 2026-12-17) IS here — no playback stage, rows are master-only.
+// a PeeStream embed is a valid player either way. PeeStream and StreamOrigin
+// were demoted 2026-12-17 (machine-downloadable policy) and stay
+// playback-classified.
 func isMasterArchiveHost(host string) bool {
 	switch host {
-	case "Uploadg", "Origrid", "Hxfile", "FreeDL", "StreamOrigin":
+	case "Uploadg", "Origrid", "Hxfile", "FreeDL":
 		return true
 	}
 	return false

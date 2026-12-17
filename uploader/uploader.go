@@ -143,6 +143,7 @@ type MultiHostUploader struct {
 	dropload      *DroploadUploader
 	filehost      *FileHostUploader
 	savefiles     *SaveFilesUploader
+	streamOrigin  *StreamOriginUploader
 	anonmp4       *AnonMP4Uploader
 	vikingfile    *VikingFileUploader
 	fileditch     *FileDitchUploader
@@ -555,6 +556,15 @@ func (m *MultiHostUploader) initHosts() {
 			m.hosts["FileDitch"] = m.fileditch.UploadWithProgress
 		}
 		// Streamain: always available (no API key required)
+		// StreamOrigin: playback redundancy host (demoted from the archive
+		// tier 2026-12-17 after the download test — no download endpoint at
+		// all, so it can never serve the processor's master re-download).
+		// Playback-side strengths stand: "videos kept forever", unlimited
+		// storage, 50 GB/file, original quality kept. Key from
+		// STREAMORIGIN_API_KEY (see NewStreamOriginUploader).
+		if m.streamOrigin != nil && m.streamOrigin.keys.count() > 0 && !isGloballyDisabled("StreamOrigin") {
+			m.hosts["StreamOrigin"] = m.streamOrigin.UploadWithProgress
+		}
 		if m.streamain != nil && !isGloballyDisabled("Streamain") {
 			m.hosts["Streamain"] = m.streamain.UploadWithProgress
 		}
@@ -567,25 +577,26 @@ func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEm
 		log = &nilLogger{}
 	}
 	return &MultiHostUploader{
-		gofile:     NewGoFileUploader(),
-		voesx:      NewVoeSXUploader(voeSXAPIKey),
-		streamtape: NewStreamtapeUploader(streamtapeLogin, streamtapeKey),
-		mixdrop:    NewMixdropUploader(mixdropEmail, mixdropToken),
-		lulustream: NewLuluStreamUploader(luluStreamKey),
-		doodstream: NewDoodStreamUploader(doodStreamKey),
-		peestream:  NewPeeStreamUploader(),
-		vidara:     NewVidaraUploader(),
-		uqload:     NewUqloadUploader(),
-		asiastream: NewAsiaStreamUploader(),
-		upload18:   NewUpload18Uploader(upload18Key),
-		dropload:   NewDroploadUploader(droploadKey),
-		filehost:   NewFileHostUploader(fileHostKey),
-		savefiles:  NewSaveFilesUploader(saveFilesKey),
-		anonmp4:    NewAnonMP4Uploader(),
-		vikingfile: NewVikingFileUploader(),
-		fileditch:  NewFileDitchUploader(),
-		streamain:  NewStreamainUploader(),
-		log:        log,
+		gofile:       NewGoFileUploader(),
+		voesx:        NewVoeSXUploader(voeSXAPIKey),
+		streamtape:   NewStreamtapeUploader(streamtapeLogin, streamtapeKey),
+		mixdrop:      NewMixdropUploader(mixdropEmail, mixdropToken),
+		lulustream:   NewLuluStreamUploader(luluStreamKey),
+		doodstream:   NewDoodStreamUploader(doodStreamKey),
+		peestream:    NewPeeStreamUploader(),
+		vidara:       NewVidaraUploader(),
+		uqload:       NewUqloadUploader(),
+		asiastream:   NewAsiaStreamUploader(),
+		upload18:     NewUpload18Uploader(upload18Key),
+		dropload:     NewDroploadUploader(droploadKey),
+		filehost:     NewFileHostUploader(fileHostKey),
+		savefiles:    NewSaveFilesUploader(saveFilesKey),
+		streamOrigin: NewStreamOriginUploader(),
+		anonmp4:      NewAnonMP4Uploader(),
+		vikingfile:   NewVikingFileUploader(),
+		fileditch:    NewFileDitchUploader(),
+		streamain:    NewStreamainUploader(),
+		log:          log,
 	}
 }
 

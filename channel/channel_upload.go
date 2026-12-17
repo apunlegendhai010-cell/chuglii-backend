@@ -44,6 +44,10 @@ func embedURLFromLink(host, link string) string {
 		// The uploader already returns the canonical iframe player
 		// (https://peeplayer.com/e/<code>), so pass it through unchanged.
 		return link
+	case "StreamOrigin":
+		// The uploader returns the canonical embed player
+		// (https://embedorigin.cc/e/<code>) — pass it through unchanged.
+		return link
 	case "Vidara":
 		// Vidara's upload response carries the finished embed URL directly
 		// (https://vidara.to/e/<code>) — pass it through unchanged.
