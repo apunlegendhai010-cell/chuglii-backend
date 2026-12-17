@@ -195,6 +195,19 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				continue
 			}
 		}
+		// Uploadg daily download-quota breaker: while the outage is active,
+		// claiming (and failing) jobs would only burn attempts and hammer the
+		// rate-limited API. Sleep until the cooldown lapses — the first claim
+		// after that acts as the probe, and a still-exhausted quota re-arms
+		// the outage for another cooldown.
+		if until, active := uploadgQuotaOutageActive(); active {
+			cfg.Logger.Warn("[%s/w%d] uploadg download quota outage — pausing claims until %s",
+				cfg.NodeID, idx, until.Format(time.RFC3339))
+			if !sleepCtx(ctx, 30*time.Second) {
+				return
+			}
+			continue
+		}
 		job, err := client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff)
 		if err != nil {
 			cfg.Logger.Warn("[%s/w%d] claim job: %v", cfg.NodeID, idx, err)
@@ -236,6 +249,19 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 					cfg.Logger.Warn("[%s/w%d] release job %s: %v", cfg.NodeID, idx, job.Filename, rerr)
 				}
 				return
+			}
+			if isUploadgQuotaError(jobErr) {
+				// Daily quota outage — release WITHOUT counting the attempt so
+				// every queued job keeps its full retry budget for when the
+				// provider resets, arm the breaker, and alert the operator once.
+				until := noteUploadgQuotaOutage()
+				cfg.Logger.Error("[%s/w%d] uploadg download quota exhausted — releasing %s with attempts preserved (claims pause until %s)",
+					cfg.NodeID, idx, job.Filename, until.Format(time.RFC3339))
+				noteUploadgQuotaAlert(cfg)
+				if rerr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rerr != nil {
+					cfg.Logger.Warn("[%s/w%d] release job %s: %v", cfg.NodeID, idx, job.Filename, rerr)
+				}
+				continue
 			}
 			cfg.Logger.Error("[%s/w%d] job %s failed (attempt %d/%d): %v", cfg.NodeID, idx, job.Filename, job.Attempts, cfg.MaxAttempts, jobErr)
 			if ferr := client.FailProcessingJob(job.ID, jobErr.Error()); ferr != nil {

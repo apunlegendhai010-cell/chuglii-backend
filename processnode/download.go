@@ -73,6 +73,14 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 			if isPermanentDownloadError(err) {
 				os.Remove(part)
 			}
+			if isUploadgQuotaError(err) {
+				// Daily download-quota outage: no master can serve right now and
+				// cycling hosts/attempts only hammers the rate-limited API.
+				// Keep the .part for resume and abort the job fast — the worker
+				// breaker releases it without burning an attempt.
+				logf("processing: %s download aborted (quota outage): %v", host, err)
+				return fmt.Errorf("download master aborted (%s): %w", host, err)
+			}
 			errs = append(errs, fmt.Sprintf("%s: %v", host, err))
 			logf("processing: %s download failed: %v", host, err)
 			continue
@@ -91,6 +99,14 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 		return fmt.Errorf("no machine-downloadable master link (have: %s)", strings.Join(hosts, ","))
 	}
 	return fmt.Errorf("all master downloads failed: %s", strings.Join(errs, "; "))
+}
+
+// uploadgQuotaBody reports whether a 429 response body is the Uploadg daily
+// API download quota error (distinct from a generic rate limit).
+func uploadgQuotaBody(b []byte) bool {
+	m := strings.ToLower(snippet(b))
+	return strings.Contains(m, "pat_download_limit_exceeded") ||
+		strings.Contains(m, "daily api download limit")
 }
 
 // isPermanentDownloadError reports whether a partial download file is known
@@ -532,6 +548,13 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 		return fmt.Errorf("uploadg verify: %w", err)
 	}
 	if resp.StatusCode != 200 {
+		// The share-gate verify endpoint 429s with {"message":"Too Many
+		// Attempts."} while the account's daily download quota is exhausted —
+		// surface the quota sentinel so the worker breaker pauses claiming
+		// instead of cycling every job's attempts against a hard daily limit.
+		if resp.StatusCode == http.StatusTooManyRequests && strings.Contains(strings.ToLower(snippet(body)), "too many attempts") {
+			return errUploadgQuotaExhausted
+		}
 		return fmt.Errorf("uploadg verify HTTP %d: %s", resp.StatusCode, snippet(body))
 	}
 
@@ -630,6 +653,11 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 		if resp2.StatusCode != 200 && resp2.StatusCode != 206 {
 			b, _ := io.ReadAll(io.LimitReader(resp2.Body, 4096))
 			resp2.Body.Close()
+			// Daily download quota: fail fast with the quota sentinel so the
+			// worker breaker engages instead of retrying for hours.
+			if resp2.StatusCode == http.StatusTooManyRequests && uploadgQuotaBody(b) {
+				return errUploadgQuotaExhausted
+			}
 			return fmt.Errorf("uploadg download HTTP %d: %s", resp2.StatusCode, snippet(b))
 		}
 		// Resolve the expected total from Content-Range (206) or Content-Length (200).
