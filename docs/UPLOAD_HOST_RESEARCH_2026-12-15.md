@@ -549,3 +549,66 @@ Bottom line: free + downloadable + long-retention is still Uploadg alone.
 Cheapest real second master: **BigWarp account** (free, 365 d) — test the
 download flow the moment a key exists. Fleet already earns from embed-host
 views, which can fund a paid tier if wanted.
+
+---
+
+## Round 7 — machine-downloadable master hunt, continued (2026-12-17)
+
+After the PeeStream/StreamOrigin demotion, the bar is: machine-downloadable +
+long retention + GB-scale files. Method: WJunction official-support forum scan
+(late-2026 launches), the fshy.ajam.dev measured-evidence catalogue, debrid
+provider success tables (a host that needs a debrid to download = NOT
+machine-downloadable for us), and first-party FAQ pages.
+
+### Ruled out with measured evidence this round
+
+- **UsersDrive** — fshy measured: free download button issues NO link without
+  a Cloudflare Turnstile token (sitekey captured); a bare HTTP client gets the
+  same page back. Retention 15 d free. Double out.
+- **Seen.ST** (launched 2026-12-09) — first-party FAQ: "A video with no views
+  for 60 days gets a notice and is deleted after a 7-day grace period."
+  Clocked. (Nice repackaging host otherwise.)
+- **Videro.im** — free = 60-day auto-cleanup (already ruled out Round 5).
+- **Hexupload** — community reports (late 2026): captchas now forced on free
+  downloads. Historically clean; now unreliable for machines.
+- **myUpload.us** (Sep 2026, ex-French-host team) — interesting all-in-one
+  (video + PPD direct download + shortener, API with scopes) but its direct
+  download module caps at **1 GB/file** (auto-zipped). Too small for
+  recordings. Watch-list for thumbnails/small assets.
+
+### New candidates needing accounts (signup links, prioritized)
+
+**1. BigWarp.pro — still the strongest free downloadable candidate**
+20 GB/file, 100 TB storage, 365-day no-download expiry, operator API verified
+live (Round 5). SibSoft-style file pages — the fleet's `downloadSibSoft` flow
+tests it the moment a key exists. Signup: `https://bigwarp.pro/?op=register`.
+
+**2. 1fichier — the JDownloader gold standard for machine downloads**
+First-party FAQ: **300 GB per file**; anonymous 15 d, free account "30 days
+after upload or 90 days after last download"; Premium kept for the whole
+subscription period. No captcha on downloads (community consensus), REST API
+with Bearer tokens (upload + `file/get_url`). Free retention is weaker than
+BigWarp's 365 d but master-keeper touching may hold it; **premium is ~€3/mo
+and would be the best value downloadable master on the market** (300 GB/file,
+clean API, no captcha, mature company). Signup: `https://1fichier.com/register`.
+
+**3. FileQ.net — 110 GB per file (!), API, very active official thread**
+(808 replies, staff responsive, free-premium-for-webmasters program). Homepage
+says anon files die in 3 days, "sign up to store longer" — free-account
+retention unpublished. Needs an account to probe (API page is a JS shell).
+Signup: `https://fileq.net/`.
+
+### Rechecked, still out
+
+- Uploadg remains the only free machine-downloadable active master. Origrid
+  restore still blocked by the full 50 GB account holding 49.4 GiB of
+  Origrid-only masters (decision pending).
+- Gofile (10-day clock), SaveFiles (2 TB finite), Mediafire (20 GB account cap),
+  Sendspace (300 MB/file) — all out on caps/clocks.
+
+### Round 7 bottom line
+
+Send-me-a-key list, in order: **BigWarp** (free, 365 d) → **1fichier** (free
+30/90 d; premium ~€3/mo is the best paid value) → **FileQ** (110 GB/file,
+retention unknown). All three speak API families the codebase already has
+(SibSoft for BigWarp; 1fichier's REST is new but simple; FileQ unknown).
