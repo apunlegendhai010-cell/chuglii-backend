@@ -164,7 +164,7 @@ func (ch *Channel) processPendingFile(pf pendingFile) {
 		finalPath = videoPath
 	} else if finalPath != videoPath {
 		// The finalizer produced a new file (e.g. .ts -> .mp4); drop the original.
-		if rmErr := os.Remove(videoPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		if rmErr := removeWithRetry(videoPath); rmErr != nil && !os.IsNotExist(rmErr) {
 			ch.Error("remove original after finalization `%s`: %s", filepath.Base(videoPath), rmErr.Error())
 		}
 	}
@@ -631,7 +631,7 @@ func (ch *Channel) runFFmpegFinalizer(filename string) (string, error) {
 			filepath.Base(filename), outDur, inDur)
 	}
 	if finalPath == filename {
-		if err := os.Remove(filename); err != nil && !os.IsNotExist(err) {
+		if err := removeWithRetry(filename); err != nil && !os.IsNotExist(err) {
 			_ = os.Remove(tempOutput)
 			return "", fmt.Errorf("remove original before replace: %w", err)
 		}
@@ -641,6 +641,45 @@ func (ch *Channel) runFFmpegFinalizer(filename string) (string, error) {
 		return "", fmt.Errorf("rename finalized output: %w", err)
 	}
 	return finalPath, nil
+}
+
+// removeWithRetry removes path, retrying the transient sharing violations
+// Windows produces right after a writer closes a file: antivirus/indexer
+// scans (and any lingering handle) hold the file for a few seconds and
+// os.Remove fails with "The process cannot access the file ..." / "Access is
+// denied". Unconditional failure here aborted finalize AFTER the ffmpeg pass
+// had already succeeded, discarding a good remux/re-encode of a full
+// recording (observed fleet-wide 2026-12-17: every node logging
+// "finalize ...: remove original before replace" while the recording itself
+// was fine). The retry loop keeps the recording; only a persistent lock
+// (still far beyond any AV scan) fails the finalize.
+func removeWithRetry(path string) error {
+	const attempts = 5
+	var err error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(time.Duration(i) * 2 * time.Second) // 2s, 4s, 6s, 8s
+		}
+		err = os.Remove(path)
+		if err == nil || os.IsNotExist(err) {
+			return nil
+		}
+		if !isWindowsTransientLock(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// isWindowsTransientLock reports whether err is a sharing violation (another
+// process still holds an open handle without FILE_SHARE_DELETE) or an access
+// denial — the two error classes a short retry actually fixes.
+func isWindowsTransientLock(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "being used by another process") ||
+		strings.Contains(s, "Being used by another process") ||
+		strings.Contains(s, "Access is denied") ||
+		strings.Contains(s, "permission denied")
 }
 
 func qualityArgsForEncoder(encoder string, quality int) []string {

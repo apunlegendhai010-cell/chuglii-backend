@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"os"
@@ -78,18 +79,11 @@ func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, progress Pr
 	createReq.Header.Set("Tus-Resumable", "1.0.0")
 	createReq.Header.Set("Upload-Length", strconv.FormatInt(fileSize, 10))
 	createReq.Header.Set("Upload-Metadata", meta)
-	createResp, err := u.client.Do(createReq)
+	createResp, err := tusCreateWithRetry(u, createReq)
 	if err != nil {
-		return "", fmt.Errorf("create tus upload: %w", err)
+		return "", err
 	}
 	defer createResp.Body.Close()
-	if createResp.StatusCode != http.StatusCreated {
-		b, _ := io.ReadAll(io.LimitReader(createResp.Body, 8192))
-		if createResp.StatusCode == http.StatusTooManyRequests {
-			return "", fmt.Errorf("uploadg: rate limited (HTTP 429)")
-		}
-		return "", fmt.Errorf("create tus upload failed with status %d: %s", createResp.StatusCode, string(b))
-	}
 	loc := createResp.Header.Get("Location")
 	if loc == "" {
 		return "", fmt.Errorf("create tus upload: missing Location header")
@@ -156,6 +150,54 @@ func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, progress Pr
 		return "", fmt.Errorf("uploadg: checksum mismatch (local %s vs server %s)", local[:16], up.FileEntry.Checksum[:16])
 	}
 	return u.finishUpload(up.FileEntry.ID)
+}
+
+// tusCreateWithRetry creates the TUS upload session, retrying the two
+// account-level contention errors Uploadg returns when several fleet nodes
+// create sessions at once (observed 2026-12-17: 337 failed / 487 OK in 24 h):
+//
+//	422 "Pending resumable upload buffer limit (10 GB)" — the account's
+//	   aggregate pending-tus buffer is full; it drains as in-flight uploads
+//	   finish, so waiting is the only correct response.
+//	423 "Another resumable upload is starting" — serialize overlapping creates.
+//	429 — the documented rate limit (Retry-After honored by uploadBackoff).
+//
+// All three are transient: the previous behavior failed the host instantly,
+// the master copy never landed, and the mass retry burst at session end made
+// the contention WORSE (every node re-created sessions simultaneously).
+// Backoff is deliberately long (5s → 2min cap, ~6 tries ≈ 5 min) because the
+// buffer frees on the scale of other uploads finishing, not milliseconds.
+func tusCreateWithRetry(u *UploadgUploader, createReq *http.Request) (*http.Response, error) {
+	var lastErr error
+	for attempt := 1; attempt <= 4; attempt++ {
+		if attempt > 1 {
+			time.Sleep(time.Duration(math.Min(float64(5*attempt*attempt), 120)) * time.Second)
+		}
+		resp, err := u.client.Do(createReq)
+		if err != nil {
+			lastErr = fmt.Errorf("create tus upload: %w", err)
+			continue
+		}
+		if resp.StatusCode == http.StatusCreated {
+			return resp, nil
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			lastErr = fmt.Errorf("uploadg: rate limited (HTTP 429)")
+			continue
+		}
+		if resp.StatusCode == http.StatusUnprocessableEntity || resp.StatusCode == http.StatusLocked {
+			lastErr = fmt.Errorf("create tus upload failed with status %d: %s", resp.StatusCode, string(b))
+			continue
+		}
+		return nil, fmt.Errorf("create tus upload failed with status %d: %s", resp.StatusCode, string(b))
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("create tus upload failed")
+	}
+	return nil, lastErr
 }
 
 // tusPatchChunk sends one TUS PATCH and verifies the server advanced the

@@ -456,27 +456,45 @@ async function evaluateRepo(config, headers) {
   });
   state.restarts = recentCompletions.length;
   if (recentCompletions.length >= throttleMax) {
-    let isNewCommit = false;
-    try {
-      const commitResp = await ghFetch(
-        `https://api.github.com/repos/${config.owner}/${repo}/commits/${branch}`,
-        headers
+    // Healthy-session bypass: the throttle exists to stop crash loops (9
+    // 1-minute failures in 10 minutes hit throttleMax instantly). But one
+    // crash loop must not lock the node out for the rest of the 24 h window
+    // when the LATEST completed run was a normal long-lived session — that
+    // is not a crash loop, it is a node that worked and then ended. Observed
+    // 2026-12-17 on node-6: run 49890017367 ran 5h50m, was cancelled at its
+    // session boundary, and the node stayed dead 3.5 h because yesterday's
+    // crash-loop failures kept restarts throttled. If the last run lived at
+    // least an hour, treat the fleet as healthy and restart.
+    const lastRanMs =
+      new Date(latestCompleted.updated_at || latestCompleted.created_at).getTime() -
+      new Date(latestCompleted.run_started_at || latestCompleted.created_at).getTime();
+    if (lastRanMs >= 60 * 60 * 1000) {
+      console.log(
+        `[${repo}] last completed run lived ${fmtDuration(lastRanMs)} — healthy session, bypassing throttle (${recentCompletions.length} runs in 24h)`
       );
-      if (commitResp && commitResp.ok) {
-        const commitData = await commitResp.json();
-        if (commitData?.sha && latestCompleted.head_sha && commitData.sha !== latestCompleted.head_sha) {
-          isNewCommit = true;
-          console.log(`[${repo}] new commit on ${branch} (${commitData.sha.slice(0, 7)} vs ${latestCompleted.head_sha.slice(0, 7)}), bypassing throttle`);
+    } else {
+      let isNewCommit = false;
+      try {
+        const commitResp = await ghFetch(
+          `https://api.github.com/repos/${config.owner}/${repo}/commits/${branch}`,
+          headers
+        );
+        if (commitResp && commitResp.ok) {
+          const commitData = await commitResp.json();
+          if (commitData?.sha && latestCompleted.head_sha && commitData.sha !== latestCompleted.head_sha) {
+            isNewCommit = true;
+            console.log(`[${repo}] new commit on ${branch} (${commitData.sha.slice(0, 7)} vs ${latestCompleted.head_sha.slice(0, 7)}), bypassing throttle`);
+          }
         }
+      } catch (e) {
+        console.warn(`[${repo}] commit check error: ${e.message}`);
       }
-    } catch (e) {
-      console.warn(`[${repo}] commit check error: ${e.message}`);
-    }
 
-    if (!isNewCommit) {
-      state.reason = `Throttled (${recentCompletions.length} runs in 24h)`;
-      state.throttled = true;
-      return state;
+      if (!isNewCommit) {
+        state.reason = `Throttled (${recentCompletions.length} runs in 24h)`;
+        state.throttled = true;
+        return state;
+      }
     }
   }
 

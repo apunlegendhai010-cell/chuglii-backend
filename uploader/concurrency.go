@@ -16,6 +16,15 @@ const (
 	defaultGoFileConcurrency = 24
 	// defaultHostConcurrency applies to every other configured host.
 	defaultHostConcurrency = 16
+	// defaultUploadgConcurrency is deliberately tiny: Uploadg is the only
+	// active MASTER-ARCHIVE host, and its account-level limits are shared by
+	// the WHOLE fleet (5 recording nodes + the processor) — a 10 GB pending
+	// resumable-upload buffer and one-tus-create-at-a-time (HTTP 422/423,
+	// observed fleet-wide 2026-12-17: 337 failed vs 487 OK in 24 h). Five
+	// nodes each running the default 16-way fan-out against one account
+	// guarantees buffer exhaustion at every session-end burst. Each node
+	// keeping 2 in flight + the tus-create retry/backoff spreads the load.
+	defaultUploadgConcurrency = 2
 )
 
 var (
@@ -34,6 +43,8 @@ var (
 		"AnonMP4":    make(chan struct{}, defaultHostConcurrency),
 		"VikingFile": make(chan struct{}, defaultHostConcurrency),
 		"AsiaStream": make(chan struct{}, 5),
+		// Master-archive tier (see defaultUploadgConcurrency above).
+		"Uploadg": make(chan struct{}, defaultUploadgConcurrency),
 		// Image upload hosts (thumbnails, sprites, previews)
 		"Catbox":         make(chan struct{}, defaultHostConcurrency),
 		"Pixhost":        make(chan struct{}, defaultHostConcurrency),
@@ -97,6 +108,9 @@ func SetHostConcurrency(perHost int) {
 	for h := range hostSems {
 		hostSems[h] = make(chan struct{}, perHost)
 	}
+	// Uploadg keeps its own tiny fleet-contention cap — retuning the generic
+	// hosts must not undo it (see defaultUploadgConcurrency).
+	hostSems["Uploadg"] = make(chan struct{}, defaultUploadgConcurrency)
 }
 
 // SetHostConcurrencyTiered replaces the per-host upload semaphores with
@@ -120,4 +134,6 @@ func SetHostConcurrencyTiered(goFile, other int) {
 			hostSems[h] = make(chan struct{}, other)
 		}
 	}
+	// Uploadg keeps its own tiny fleet-contention cap (see above).
+	hostSems["Uploadg"] = make(chan struct{}, defaultUploadgConcurrency)
 }

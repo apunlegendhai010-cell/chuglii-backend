@@ -32,8 +32,44 @@ type AffiliateModel struct {
 	IsHD          bool   `json:"is_hd"`
 	IsNew         bool   `json:"is_new"`
 	SecondsOnline int    `json:"seconds_online"`
-	Tags          string `json:"tags"`
-	Countries     string `json:"countries"`
+	Tags          FlexString `json:"tags"`
+	Countries     FlexString `json:"countries"`
+}
+
+// FlexString tolerates the onlinerooms API's inconsistent field shapes: the
+// `tags`/`countries` fields arrive as a JSON string on chaturbate.com but as
+// a JSON array of strings on the cb.xxx deployment. A hard `string` target
+// made every response unmarshal fail ("cannot unmarshal array into Go struct
+// field AffiliateModel.tags"), which killed the whole bulk liveness check
+// every tick — the only field the caller consumes is CurrentShow, but the
+// parse error aborted before any model was stored. Arrays are joined with
+// ", "; null/missing decode to "".
+type FlexString string
+
+func (f *FlexString) UnmarshalJSON(b []byte) error {
+	switch {
+	case len(b) == 0 || string(b) == "null":
+		*f = ""
+		return nil
+	case b[0] == '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*f = FlexString(s)
+		return nil
+	case b[0] == '[':
+		var arr []string
+		if err := json.Unmarshal(b, &arr); err != nil {
+			return err
+		}
+		*f = FlexString(strings.Join(arr, ", "))
+		return nil
+	default:
+		// Numbers/objects: keep the raw JSON rather than failing the whole list.
+		*f = FlexString(b)
+		return nil
+	}
 }
 
 // AffiliateAPIResult caches affiliate API results with a TTL.

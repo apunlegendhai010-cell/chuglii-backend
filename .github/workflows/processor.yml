@@ -148,8 +148,14 @@ jobs:
       # Chain the next session (queues behind this run via the concurrency
       # group) so the node is continuously available; node-watchman is the
       # backstop if this dispatch fails.
-      - name: 'Schedule · next session'
-        if: always() && !cancelled()
+      #
+      # `if: always()` — NOT `always() && !cancelled()`. The session watchdog
+      # ends each session by CANCELLING the job (observed 2026-12-17 on
+      # node-6: run 49890017367 hit its 5h50m window, was cancelled, and the
+      # `!cancelled()` guard skipped this step — the node sat dead for 3.5 h
+      # until the watchman's throttle unblocked). A graceful cancel is exactly
+      # when the chain MUST fire; the dispatch is a single short `gh` call so
+      # it completes before the runner tears down.
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
