@@ -363,3 +363,24 @@ True-unlimited + machine-downloadable + free has exactly one answer today:
 full downloadable master). Free upload-only cold-copy redundancy meanwhile:
 PeeStream / Vidara (live integrators exist) and StreamCash (new integrator
 needed). Everything else is clocked, capped, captcha'd, invite-only, or paid.
+
+### Decision (2026-12-17, after Round 4): Telegram rejected by operator, PeeStream added
+
+Operator declined the Telegram/gotd path (bot-API limits + session plumbing too
+complex). Chosen instead: the best ALREADY-SETUP host — **PeeStream joined the
+master fan-out** (commit 87a5929):
+
+- `uploader.MasterHosts` = Uploadg + PeeStream (fan-out only).
+- PeeStream is deliberately NOT journal-classified (IsMasterHost etc.): the
+  upload journal is shared between playback and master stages with identical
+  link shapes, so classification would let a playback success suppress the
+  master upload (stageUploadMasters dedup) and break processor link recovery.
+- Not machine-downloadable free → not in downloadMasterURLs; no master-keeper
+  tick needed (never deletes).
+- Backfill path on node-6 got PEESTREAM_API_KEY pass-through.
+
+Effect: every finished recording is now archived on Uploadg (primary,
+downloadable) AND PeeStream (cold copy, never deleted). An Uploadg loss is
+recoverable from PeeStream via the journal. Next full-unlimited downloadable
+candidate remains AnonMP4 (watch its origin) or a paid tier (FreeDL/Uqload
+premium, Pixeldrain prepaid).
