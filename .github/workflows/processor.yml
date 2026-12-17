@@ -156,6 +156,8 @@ jobs:
       # until the watchman's throttle unblocked). A graceful cancel is exactly
       # when the chain MUST fire; the dispatch is a single short `gh` call so
       # it completes before the runner tears down.
+      - name: 'Schedule · next session'
+        if: always()
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
