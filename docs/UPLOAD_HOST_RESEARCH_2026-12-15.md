@@ -494,3 +494,58 @@ Both provided keys were validated live before any code:
 Archive tier now: Uploadg (downloadable primary) + PeeStream (never deletes)
 + StreamOrigin (forever, original quality). Both cold copies verified against
 their own FAQ guarantees; neither needs master-keeper touching.
+
+---
+
+## Round 6 — download tests + master-tier policy enforced (2026-12-17, commits 57a43f6+39adeda)
+
+User policy set explicitly: **a master host must be machine-downloadable.**
+Test downloads properly; if a host can't be downloaded, remove it from master
+upload completely and throw it to the after-process (playback) upload hosts.
+
+### Download test results (real uploads, every documented path)
+
+| Host | Upload | Download paths tried | Verdict |
+|---|---|---|---|
+| PeeStream | ✅ real 1.4 MB upload (`LJgKthzRH9oK`) | `/dl/<code>` → 303 to interactive LOGIN; `/api/file/direct_link` → 404; `/d/` pages → 404; embed = JS shell | **NOT downloadable** → demoted |
+| StreamOrigin | ✅ real upload (`ahybzmnjba81`) | API reference has NO download endpoint ("download" = remote-ingest only); embed = signed HLS | **NOT downloadable** → demoted |
+| Uploadg | (baseline, processor pulls daily) | share-gate PoW + ticket | downloadable — stays primary |
+
+Actions taken (57a43f6 + 39adeda):
+- Master fan-out + journal classification back to **Uploadg only**.
+- PeeStream: already a playback host — nothing to move.
+- **StreamOrigin registered in the PLAYBACK fan-out** (MultiHostUploader +
+  embedURLFromLink pass-through): "kept forever", unlimited, 50 GB/file,
+  original quality — now redundancy for viewers instead of the archive.
+- Both keep their uploaders + workflow secrets (still used for playback).
+
+### Origrid restore investigation (the natural second master — blocked)
+
+- Operator API confirmed live with the fleet key: `GET /api/v1/files` lists 40
+  files, **49.99 / 50 GiB — the account is FULL**.
+- sha256 match vs upload_journal fails (journal uses FastFileHash, not full
+  sha256); filename match: only 5 files (0.62 GiB) provably have an Uploadg
+  primary. **The other 35 files (49.4 GiB) are Origrid-ONLY masters** —
+  recordings from the 12-16 04:55-08:03 window when the Uploadg 422 storm
+  killed most primaries. Deleting them = irreversible archive loss; NOT done.
+- Restore path (documented in uploader/masters.go): free the 50 GB (paid Plus,
+  or let unprotected copies lapse) → re-add Origrid to MasterHosts (its
+  download flow + master-keeper 10-day touching never left) → then the
+  AUTOMATIC Contributor tier (≤25 GB stored, 30 days, clean record) gives
+  100 GB + never-expiring links.
+
+### New-downloadable-master bench (what "find new" can actually deliver)
+
+| Candidate | Retention | Download | Blocker |
+|---|---|---|---|
+| **BigWarp.pro** | 365 d no-download, 20 GB/file, 100 TB | SibSoft-style page; fleet's downloadSibSoft exists — viability untested (needs account key) | user must sign up (bigwarp.pro/?op=register) |
+| Streamtape | ~60 d no-view ("usually longer") | community scrapers extract direct MP4; API blocked from this machine, local .env creds stale (runners hold fresh ones) | runner-side test needed |
+| Origrid | 90 d touched / never (Contributor) | ✅ flow implemented | quota full (above) |
+| FreeDL premium | 180 d | ✅ with premium ($8.95/30d) | paid |
+| Uqload premium | never | ✅ direct HLS/MP4 via API | paid |
+| Pixeldrain Prepaid | never | ✅ hotlink | €4/TB/mo |
+
+Bottom line: free + downloadable + long-retention is still Uploadg alone.
+Cheapest real second master: **BigWarp account** (free, 365 d) — test the
+download flow the moment a key exists. Fleet already earns from embed-host
+views, which can fund a paid tier if wanted.
