@@ -143,6 +143,10 @@ jobs:
           PROCESSOR_CACHE_GB: '15'
           PROCESSOR_RECOVER_MINUTES: '60'
           PROCESSOR_BACKLOG_ALERT: '25'
+          # Operator alert sink for processor-level incidents (Uploadg daily
+          # download-quota outage, backlog alert). Same Discord webhook the
+          # rest of the fleet alerts through.
+          PROCESSOR_ALERT_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL || secrets.DISCORD_WEBHOOK }}
           PROCESSOR_COMPRESS: 'auto'
           PROCESSOR_MAX_HEIGHT: '0'
           PROCESSOR_LOUDNORM: 'false'
