@@ -289,3 +289,77 @@ would make FreeDL a real machine-download fallback.
 supported), wired into `MasterHosts` + `masterFileSizeCaps` (10 GB/file) +
 journal host lists (processing_queue, supabase, server/db, processor) +
 `downloadMasterURLs`. Secrets set on node-1…node-6 + chuglii-backend.
+
+---
+
+## Round 4 — deep sweep for TRUE-unlimited masters (2026-12-17)
+
+Question: which host provides **true unlimited storage + uploads + downloads** to
+pair with Uploadg (the only active master since Origrid/Hxfile/FreeDL retirement)?
+Bar: machine-downloadable (the processor pulls masters back), no inactivity
+deletion, GB-scale files, free (or explicitly noted as paid).
+
+### ⭐ The find: Telegram as the storage layer (MTProto user API)
+
+The only free service on the internet that meets every master-tier requirement:
+
+| Requirement | Telegram |
+|---|---|
+| Total storage | **No cap — officially unlimited** (Telegram Premium FAQ) |
+| Per-file | 2 GB free / 4 GB premium (merged recordings >1.9 GB need split+reassemble) |
+| Expiry | **Never** — messages/files persist until deleted; no inactivity deletion of media |
+| Uploads | unlimited count; ~45 MiB/s measured |
+| Downloads | ✅ machine-downloadable via MTProto client API (Bot API is capped at 50 MB up / 20 MB down — MUST use a user session) |
+| Speed | **40–52 MiB/s down / 41–54 MiB/s up** through media-only DC addresses (gotd v0.167+, production-measured Dec 2026) |
+| Cost | $0 |
+| Adult content | legal adult allowed in private channels |
+| Catch 1 | account self-destruct after ~6–18 months of zero API activity → a weekly keep-alive ping (edge worker or processor tick) makes this moot |
+| Catch 2 | needs a dedicated account + api_id/api_hash + persisted session string (secret) |
+| Catch 3 | FLOOD_WAIT handling — gotd handles reconnects/waits; uploads must keep ~1 MiB in flight per connection (its default since #2012) |
+
+Go integration path: **gotd/td** (pure-Go MTProto 2.0, actively maintained —
+merges #2012/#2021 landed 2026-12-03/04 adding `Client.Uploader()` and
+media-only upload addresses). Upload = document message to a private archive
+channel; journal stores channel id + message id (+ part count for splits);
+download = `client.Download(location)` via FileDC pool with resume, then
+reassemble split parts, then the existing sha256 verify.
+
+Proven pattern (deep sources): dev.to "TG-S3" (S3-compatible over Telegram,
+three-tier cache), tel-archive + TGWebDrive + Telegrab (split/encrypt/parallel
+upload tools), limitlesscloud.org limits table (verified 2026-11-26: no total
+cap, 2 GB/4 GB, bot API caps).
+
+### WJunction deep sweep — the rest of the "no expiry" scene (probed/checked 2026-12-17)
+
+| Host | Claim | Class | Verdict for master tier |
+|---|---|---|---|
+| StreamCash.to (May 2026 host, 503-reply thread) | "No File Expiry & unlimited storage (unless abused)" | embed | upload-only cold copy candidate; no free direct download |
+| FlyFile.app (May 2026) | adult OK, REST API v1, remote/rclone ingest, 20 GB premium | embed | retention unpublished — watch-list |
+| Streamflash.sx | "keep all your videos for life" | embed | **$0.02/GB one-time** for inactive videos — cheap paid cold copy, not free |
+| LuluStream | unlimited storage | embed | 60d free deletion / never on premium — paid only |
+| AsiaStreampro | "zero inactivity deletion, unlimited, permanent" | embed | already live in fleet as watch-list host; claims unproven (new, astroturf flags) |
+| VidSonic (beta) | unlimited storage | embed | self-declared 90-day policy "for now" — beta risk |
+| Zoplayer/Gupload | unlimited, no expiry, NSFW | embed | invite-only for high-traffic partners — unchanged |
+
+### Rejected on policy/capability (checked this round)
+
+- **Internet Archive** — unlimited + permanent + machine-download + free, BUT
+  ToS prohibits pornographic material; cam archives would risk item/account
+  removal. Hard no.
+- **Pixeldrain free** — Jan 2026 change: 10 GB/file max, 60-day inactivity
+  expiry (was 120), and hotlinking/direct download requires Pro (€4/mo) or
+  Prepaid (€4/TB/mo storage, then genuinely no expiry). The prepaid tier is a
+  real paid endgame option, not a free one.
+- **Object-storage free tiers** (Backblaze B2, Cloudflare R2, Storj, iDrive e2)
+  — all ≤10-25 GB free. Too small for an archive tier growing GBs/hour.
+- **AnonMP4** — still hard-down (timeout + 525 re-verified 2026-12-17; offline
+  since Dec 6 per XMRList). Remains the best keyless "full equal" when it
+  returns.
+
+### Bottom line (Round 4)
+
+True-unlimited + machine-downloadable + free has exactly one answer today:
+**Telegram via gotd** (Uploadg remains primary; Telegram becomes the second
+full downloadable master). Free upload-only cold-copy redundancy meanwhile:
+PeeStream / Vidara (live integrators exist) and StreamCash (new integrator
+needed). Everything else is clocked, capped, captcha'd, invite-only, or paid.
