@@ -461,3 +461,36 @@ Cold-copy bench after PeeStream: **Stream Origin (forever + 50 GB + original
 quality) > StreamCash (forever, slower queues) > BigWarp.pro (365d, flaky
 lineage) > Vidara (zero-effort, cap caveat)**. Downloadable-master bench is
 still paid-only until AnonMP4 recovers.
+
+### Round 5 implementation — StreamOrigin wired (2026-12-17, commit 708b96f)
+
+Both provided keys were validated live before any code:
+
+- **StreamOrigin** (key provisioned): account/info OK (storage_left: -1,
+  unlimited), upload/server OK (Bearer auth; returns a ONE-USE upload URL
+  valid ~1 h), **real multipart upload OK** (files[].filecode), file/info OK
+  (embed https://embedorigin.cc/e/<code>, encode_status pending→ready,
+  file_sizes lists the original "o" quality — kept exactly as uploaded).
+  Integrator: uploader/streamorigin.go (STREAMORIGIN_API_KEY, ring rotation,
+  documented error classes: 403 Wrong auth/suspended, 429 rate limit,
+  400 "Daily upload limit reached", upload endpoint's real-HTTP { message }
+  failures). Wired into MasterHosts fan-out AND journal classification (no
+  fleet playback stage → rows are exclusively master copies → proper dedup).
+  Secrets set on node-1..6 + chuglii-backend; pass-through added to
+  secure-rdp.yml + processor.yml. Offline tests pin flow + error classes.
+- **StreamCash** (key stored on chuglii-backend as STREAMCASH_API_KEY for
+  later): account/info + upload/server answer, but the node upload endpoint
+  (up.streamcash.to/api/upload/) rejected every auth shape tried (api_key /
+  key field, query param, Bearer, X-API-Key, 7 field-name variants) — the
+  upload API is evidently not public yet (staff told a user "not supported
+  yet" for remote upload; z-o-o-m added the host 2026-06-26 so a flow exists
+  behind their closed plugins). Also learned in-thread: 10 GB/video cap
+  (staff), re-encodes to HLS (cdn.streamcash.to/videos/<id>/index.m3u8 per
+  cloudstream extractor) — so archive copies would drift from the original.
+  Status: PARKED — ask staff for the upload API before spending more time.
+- **BigWarp.pro**: key not provided; API verified live with a fake key
+  (proper SibSoft JSON). Needs an account if wanted (365-day expiry tier).
+
+Archive tier now: Uploadg (downloadable primary) + PeeStream (never deletes)
++ StreamOrigin (forever, original quality). Both cold copies verified against
+their own FAQ guarantees; neither needs master-keeper touching.
