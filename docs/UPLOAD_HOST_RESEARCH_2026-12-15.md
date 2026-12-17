@@ -384,3 +384,80 @@ downloadable) AND PeeStream (cold copy, never deleted). An Uploadg loss is
 recoverable from PeeStream via the journal. Next full-unlimited downloadable
 candidate remains AnonMP4 (watch its origin) or a paid tier (FreeDL/Uqload
 premium, Pixeldrain prepaid).
+
+---
+
+## Round 5 — "find more" sweep (2026-12-17, after PeeStream was wired)
+
+Method: WJunction threads (first-party staff statements), mirroruploadx
+upload-tested catalogue (refreshed 2026-11-18), direct domain + API probes
+from this machine.
+
+### New candidates worth real accounts
+
+**1. Stream Origin — streamorigin.cc (+ .com both answer 200)**
+FAQ is explicit and first-party: "Do videos expire? No. Videos are kept
+forever." Unlimited storage, **up to 50 GB per file**, and — unique in the
+whole scene — **the original file is kept exactly as uploaded, no re-encode**,
+so the archive copy IS the recording (no transcode drift). Chunked resumable
+uploads + remote URL + FTP/SFTP + clone + signed playback + API. Video-only.
+Caveat: brand-new (API listed in mirroruploadx changelog 2026-11-12) — treat
+as a cold copy with a reliability watch, exactly like AsiaStream.
+Verdict: **best next cold-copy master** pending an account + API key.
+
+**2. StreamCash.to — probed 200 today**
+Staff claim (WJunction thread, 503 replies, staff active daily): "No File
+Expiry & unlimited storage (unless abused)". API confirmed by staff
+("Yes, we do"), DMCA-compliant (fine — our recordings are ours), adult
+content in active community use. Premium launched Jul 2026 ($9.90/mo XMR).
+Red flags: encoding queue slowness reported repeatedly (FTP clogged by
+"thousands of large files daily"), one payout-suspension complaint. Young
+host (May 2026).
+Verdict: solid third cold copy; needs account + key.
+
+**3. BigWarp.pro — probed today, API LIVE**
+`GET /api/account/info` and `/api/upload/server` answer proper SibSoft-style
+JSON (`server_time 2026-12-17`, "Invalid key" for fakes). Premium page:
+free **20 GB/file** (50 GB premium), **100 TB storage**, file expiry **365
+days no downloads**, remote URL upload, full multipart API with a
+`file_adult` flag. Upload-tested alive by mirroruploadx as of 2026-11-18.
+Big caveat: the same operation shut bigwarp.io down in Nov 2025 ("this
+service wasn't profitable") and relaunched; the lineage is bigwarp.io →
+VidNest.io → bigwarp.pro. Treat as churn-tier redundancy only — never a
+primary.
+
+### Checked and ruled out this round
+
+- **Videro.im** (Aug 2026, adult-friendly, API): free files auto-deleted after
+  60 days with 0 views. Clocked.
+- **Vidhold**: "deleted after a long time without views" (own 404 page);
+  5 GB cap. Clocked + small.
+- **StreamRuby**: 60-day inactivity (mirroruploadx-measured).
+- **StreamSB/Ninjastream "never delete" lore (2021 threads)**: lineage is the
+  VidHide/EarnVids family with 2026 non-payment reports. Avoid.
+- **AnonMP4**: STILL down (re-probed: timeout + 525, offline since Dec 6).
+
+### Already-setup host that could join without any signup
+
+- **Vidara** — staff-confirmed never-expire + unlimited storage, integrator
+  live, key provisioned. Adding it as a second cold copy needs zero user
+  action BUT the account is young (created ~2026-12-15) and on the 400
+  files/day ramp (→800); fleet playback already pushes ~180 files/day, master
+  copies would roughly double that. Recommend asking Vidara staff in-thread
+  to confirm/raise the cap before wiring, or wire and watch for rejections.
+
+### Paid one-liners (if a downloadable second master is ever wanted)
+
+- Streamflash.sx: $0.02/GB **one-time** for inactive videos kept for life.
+- StreamCash premium: $9.90/mo (XMR).
+- FreeDL premium: $8.95/30d — unlocks machine downloads on the already-
+  integrated FreeDL (180-day retention).
+- Pixeldrain Prepaid: €4/TB/mo storage, no expiry, hotlink — real object
+  storage; ~€4-8/mo at fleet scale.
+
+### Round 5 bottom line
+
+Cold-copy bench after PeeStream: **Stream Origin (forever + 50 GB + original
+quality) > StreamCash (forever, slower queues) > BigWarp.pro (365d, flaky
+lineage) > Vidara (zero-effort, cap caveat)**. Downloadable-master bench is
+still paid-only until AnonMP4 recovers.
