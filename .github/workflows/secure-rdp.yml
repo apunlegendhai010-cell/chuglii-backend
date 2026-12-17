@@ -104,6 +104,9 @@ jobs:
       CATBOX_PROXY_URL: ${{ secrets.CATBOX_PROXY_URL }}
       STREAMAIN_PROXY_URL: ${{ secrets.STREAMAIN_PROXY_URL }}
       PEESTREAM_API_KEY: ${{ secrets.PEESTREAM_API_KEY }}
+      # Stream Origin: upload-only cold-copy master (kept forever, original
+      # quality). See uploader/streamorigin.go.
+      STREAMORIGIN_API_KEY: ${{ secrets.STREAMORIGIN_API_KEY }}
       CATBOX_USERHASH: ${{ secrets.CATBOX_USERHASH }}
       IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
       IMGCHEST_TOKEN: ${{ secrets.IMGCHEST_TOKEN }}

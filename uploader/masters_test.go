@@ -253,6 +253,12 @@ func TestMastersUploadHostMath(t *testing.T) {
 	if IsMasterHost("PeeStream") {
 		t.Fatalf("IsMasterHost(PeeStream) = true — its playback rows would be misclassified")
 	}
+	// StreamOrigin is a fan-out cold-copy master AND journal-classified: the
+	// fleet has no StreamOrigin playback stage, so its journal rows are
+	// exclusively master copies and dedup/reconcile classification is safe.
+	if !masterFanoutContains("StreamOrigin") || !IsMasterHost("StreamOrigin") {
+		t.Fatalf("StreamOrigin must be in the fan-out AND journal-classified")
+	}
 	// Playback-only hosts must never be classified as masters.
 	for _, h := range []string{"GoFile", "DoodStream", "Vidara"} {
 		if IsMasterHost(h) || masterFanoutContains(h) {
@@ -309,8 +315,8 @@ func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
 			t.Fatalf("%s must still be recognized as a legacy master host", retired)
 		}
 	}
-	if len(MasterHosts) != 2 || MasterHosts[0] != "Uploadg" || MasterHosts[1] != "PeeStream" {
-		t.Fatalf("active fan-out must be Uploadg + PeeStream, got %v", MasterHosts)
+	if len(MasterHosts) != 3 || MasterHosts[0] != "Uploadg" || MasterHosts[1] != "PeeStream" || MasterHosts[2] != "StreamOrigin" {
+		t.Fatalf("active fan-out must be Uploadg + PeeStream + StreamOrigin, got %v", MasterHosts)
 	}
 }
 

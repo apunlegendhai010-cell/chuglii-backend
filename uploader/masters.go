@@ -34,6 +34,15 @@ import (
 //     Uploadg loss is recoverable (manual via the journal, or automatically
 //     if a premium direct-link key is ever added). It needs no master-keeper
 //     touching (no inactivity window).
+//   - StreamOrigin (added 2026-12-17) is a second upload-only COLD COPY:
+//     "videos are kept forever" (their FAQ), unlimited storage
+//     (storage_left: -1), 50 GB/file, and the ORIGINAL file is kept exactly
+//     as uploaded — no transcode drift, so the archive copy is the recording.
+//     Verified live with a real upload 2026-12-17. Same posture as PeeStream:
+//     not machine-downloadable free, not in downloadMasterURLs, no
+//     master-keeper tick. Unlike PeeStream it has NO playback stage in the
+//     fleet, so its journal rows are exclusively master copies and it IS
+//     journal-classified (proper dedup, links never leak into upload_links).
 //
 // IMPORTANT — MasterHosts is the FAN-OUT list only. PeeStream is NOT in
 // IsMasterHost/masterHostSet: the upload journal is shared between the
@@ -55,16 +64,18 @@ import (
 //   - FreeDL (2026-12-16, same day as integration): uploads fine but free
 //     downloads run a 60 s countdown + hCaptcha + an ad-gate, and its API
 //     blocks direct links entirely ("This function not allowed in API").
-var MasterHosts = []string{"Uploadg", "PeeStream"}
+var MasterHosts = []string{"Uploadg", "PeeStream", "StreamOrigin"}
 
 // LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
 // anymore, but their existing journal links remain master-only.
 var LegacyMasterHosts = []string{"Origrid", "Hxfile", "FreeDL"}
 
-// masterJournalHosts are the fan-out hosts whose journal links are DOWNLOAD
-// PAGES (not players) and must therefore never leak into playback upload_links.
-// PeeStream is intentionally absent — see the MasterHosts comment.
-var masterJournalHosts = []string{"Uploadg"}
+// masterJournalHosts are the fan-out hosts whose journal links must never
+// leak into playback upload_links. PeeStream is intentionally absent (shared
+// playback/master journal namespace — see the MasterHosts comment);
+// StreamOrigin IS here because the fleet has no StreamOrigin playback stage,
+// so its journal rows are exclusively master copies.
+var masterJournalHosts = []string{"Uploadg", "StreamOrigin"}
 
 var masterHostSet = func() map[string]bool {
 	m := map[string]bool{}
@@ -95,19 +106,21 @@ var masterFileSizeCaps = map[string]int64{
 // host being down never blocks the recording (the playback fan-out already
 // succeeded by the time this runs) and never disables video hosts.
 type MastersUploader struct {
-	uploadg   *UploadgUploader
-	freedl    *FreedlUploader
-	peeStream *PeeStreamUploader
-	available map[string]uploaderFunc
-	once      sync.Once
+	uploadg      *UploadgUploader
+	freedl       *FreedlUploader
+	peeStream    *PeeStreamUploader
+	streamOrigin *StreamOriginUploader
+	available    map[string]uploaderFunc
+	once         sync.Once
 }
 
 // NewMastersUploader builds the archive-tier uploader set from env.
 func NewMastersUploader() *MastersUploader {
 	return &MastersUploader{
-		uploadg:   NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
-		freedl:    NewFreedlUploader(),
-		peeStream: NewPeeStreamUploader(),
+		uploadg:      NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
+		freedl:       NewFreedlUploader(),
+		peeStream:    NewPeeStreamUploader(),
+		streamOrigin: NewStreamOriginUploader(),
 	}
 }
 
@@ -123,6 +136,9 @@ func (m *MastersUploader) AvailableMasters() []string {
 		}
 		if m.peeStream.keys.count() > 0 {
 			m.available["PeeStream"] = m.peeStream.UploadWithProgress
+		}
+		if m.streamOrigin.keys.count() > 0 {
+			m.available["StreamOrigin"] = m.streamOrigin.UploadWithProgress
 		}
 	})
 	out := make([]string, 0, len(m.available))

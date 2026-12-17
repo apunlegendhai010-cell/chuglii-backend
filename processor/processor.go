@@ -33,17 +33,19 @@ import (
 	"time"
 )
 
-// MasterHosts mirrors uploader.MasterHosts's UPLOADG-CLASSIFIED subset (kept
+// MasterHosts mirrors uploader.MasterHosts's JOURNAL-CLASSIFIED subset (kept
 // as a literal so the processor package does not import the uploader's
 // key-dependent init paths in tests). PeeStream joined the uploader's fan-out
 // list 2026-12-17 as an upload-only cold-copy master, but it is deliberately
 // NOT mirrored here: its journal rows are indistinguishable from its playback
 // rows (same player link shape), so it must stay playback-classified — see
-// uploader/masters.go.
+// uploader/masters.go. StreamOrigin (also 2026-12-17, also cold-copy) IS
+// mirrored: the fleet has no StreamOrigin playback stage, so its journal rows
+// are exclusively master copies.
 // Hxfile (removed from the codebase) and FreeDL were retired 2026-12-16;
 // their journaled links still count as masters via the legacy host lists in
 // database/server.
-var MasterHosts = []string{"Uploadg"}
+var MasterHosts = []string{"Uploadg", "StreamOrigin"}
 
 // Source is one machine-download extractor the processor may use.
 type Source struct {
