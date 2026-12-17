@@ -237,17 +237,39 @@ func TestMasterFileSizeCaps(t *testing.T) {
 
 // TestMastersUploadHostMath pins the archive-host classification invariants.
 func TestMastersUploadHostMath(t *testing.T) {
+	// Uploadg is both a fan-out host and journal-classified (download-page
+	// link shape).
+	if !IsMasterHost("Uploadg") {
+		t.Fatalf("IsMasterHost(Uploadg) = false")
+	}
+	// PeeStream is a fan-out cold-copy master but MUST stay playback-classified:
+	// its journal rows are indistinguishable from its playback rows (same
+	// peeplayer.com/e/<code> link shape), so classifying it would let a playback
+	// success suppress the master upload and would make the processor's journal
+	// link recovery drop its genuine playback links.
+	if !masterFanoutContains("PeeStream") {
+		t.Fatalf("PeeStream must be in the MasterHosts fan-out")
+	}
+	if IsMasterHost("PeeStream") {
+		t.Fatalf("IsMasterHost(PeeStream) = true — its playback rows would be misclassified")
+	}
+	// Playback-only hosts must never be classified as masters.
+	for _, h := range []string{"GoFile", "DoodStream", "Vidara"} {
+		if IsMasterHost(h) || masterFanoutContains(h) {
+			t.Fatalf("%q leaked into the archive tier", h)
+		}
+	}
+}
+
+// masterFanoutContains mirrors the fan-out membership IsMasterHost used to
+// derive from, before the two lists were decoupled.
+func masterFanoutContains(host string) bool {
 	for _, h := range MasterHosts {
-		if !IsMasterHost(h) {
-			t.Fatalf("IsMasterHost(%q) = false", h)
+		if h == host {
+			return true
 		}
 	}
-	// Playback hosts must never be classified as masters.
-	for _, h := range []string{"GoFile", "DoodStream", "PeeStream", "Vidara"} {
-		if IsMasterHost(h) {
-			t.Fatalf("IsMasterHost(%q) = true — playback host leaked into the archive tier", h)
-		}
-	}
+	return false
 }
 
 // sha256Sum is a small helper for tests.
@@ -287,8 +309,8 @@ func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
 			t.Fatalf("%s must still be recognized as a legacy master host", retired)
 		}
 	}
-	if len(MasterHosts) != 1 || MasterHosts[0] != "Uploadg" {
-		t.Fatalf("Uploadg must be the only active master host, got %v", MasterHosts)
+	if len(MasterHosts) != 2 || MasterHosts[0] != "Uploadg" || MasterHosts[1] != "PeeStream" {
+		t.Fatalf("active fan-out must be Uploadg + PeeStream, got %v", MasterHosts)
 	}
 }
 

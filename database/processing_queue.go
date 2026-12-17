@@ -293,6 +293,8 @@ func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, erro
 		}
 		switch r.Host {
 		// Hxfile/FreeDL/Origrid: retired 2026-12-16; kept for historical rows.
+		// PeeStream (fan-out cold-copy master, 2026-12-17) is intentionally NOT
+		// here — its journal rows are shared with its playback stage.
 		case "Uploadg", "Origrid", "Hxfile", "FreeDL":
 			if _, exists := out[r.Host]; !exists {
 				out[r.Host] = r.Link

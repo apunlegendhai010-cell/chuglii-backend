@@ -1907,10 +1907,13 @@ func DeleteJournalByHash(fileHash string) error {
 // about, in releaseBatchSize-sized batches.
 //
 // Returns the number of links restored.
-// isMasterArchiveHost mirrors uploader.MasterHosts (duplicated as a literal
+// isMasterArchiveHost mirrors uploader.IsMasterHost (duplicated as a literal
 // because the uploader package imports server). Master links stay journal-only;
 // retired historical hosts (Origrid, Hxfile, FreeDL) remain listed so old
-// journal links can never leak into playback upload_links.
+// journal links can never leak into playback upload_links. PeeStream (fan-out
+// cold-copy master, 2026-12-17) is intentionally NOT here: its journal rows
+// are indistinguishable from its playback rows (same player link shape), and
+// a PeeStream embed is a valid player either way.
 func isMasterArchiveHost(host string) bool {
 	switch host {
 	case "Uploadg", "Origrid", "Hxfile", "FreeDL":
