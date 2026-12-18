@@ -130,3 +130,48 @@ func TestFanoutPublishMinHostsIsReachable(t *testing.T) {
 		t.Fatalf("fanoutPublishMinHosts = %d, want between 4 and 8", fanoutPublishMinHosts)
 	}
 }
+
+// TestMewPocketCleanupPlan pins the lifecycle of the transfer copy: delete it
+// once the fan-out is done, but never delete the only remaining master.
+func TestMewPocketCleanupPlan(t *testing.T) {
+	journal := func(entries ...[2]string) []database.UploadJournal {
+		out := make([]database.UploadJournal, 0, len(entries))
+		for _, e := range entries {
+			out = append(out, database.UploadJournal{Host: e[0], Status: e[1], Link: "https://mew-pocket.de5.net/files/abc123.mp4"})
+		}
+		return out
+	}
+
+	// MewPocket + Uploadg: the transfer copy goes.
+	name, action := mewPocketCleanupPlan(journal(
+		[2]string{"Uploadg", "success"},
+		[2]string{"MewPocket", "success"},
+	), true)
+	if action != "delete" || name != "abc123.mp4" {
+		t.Fatalf("with a permanent Uploadg copy: got (%q,%q), want (abc123.mp4,delete)", name, action)
+	}
+
+	// MewPocket only: deleted by default — the operator wants the storage back.
+	if _, action = mewPocketCleanupPlan(journal([2]string{"MewPocket", "success"}), false); action != "delete" {
+		t.Fatalf("sole master must be deleted by default, got %q", action)
+	}
+
+	// MewPocket only with MEWPOCKET_KEEP_SOLE_MASTER=1: kept (re-distribute safety).
+	name, action = mewPocketCleanupPlan(journal([2]string{"MewPocket", "success"}), true)
+	if action != "keep" {
+		t.Fatalf("with the safety switch on, the sole master must be kept, got (%q,%q)", name, action)
+	}
+
+	// No MewPocket copy at all: nothing to do.
+	if _, action = mewPocketCleanupPlan(journal([2]string{"Uploadg", "success"}), false); action != "" {
+		t.Fatalf("without a MewPocket copy nothing must happen, got %q", action)
+	}
+
+	// A failed MewPocket row is not a copy.
+	if _, action = mewPocketCleanupPlan(journal(
+		[2]string{"Uploadg", "success"},
+		[2]string{"MewPocket", "failed"},
+	), false); action != "" {
+		t.Fatalf("a failed MewPocket row must not trigger a delete, got %q", action)
+	}
+}

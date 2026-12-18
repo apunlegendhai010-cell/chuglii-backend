@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 )
 
 // Live smoke test against the real host. Skipped unless MEWPOCKET_LIVE=1.
@@ -86,4 +88,63 @@ func TestLiveMewPocketUploadAndAlbums(t *testing.T) {
 		t.Fatalf("range status = %d, want 206", resp.StatusCode)
 	}
 	t.Logf("range: %s %s", resp.Header.Get("Content-Range"), resp.Header.Get("Accept-Ranges"))
+}
+
+// Live delete check: the processor frees the transfer copy once the fan-out is
+// done, so a deleted link must actually stop resolving.
+func TestLiveMewPocketDeleteAfterFanout(t *testing.T) {
+	if os.Getenv("MEWPOCKET_LIVE") != "1" {
+		t.Skip("MEWPOCKET_LIVE not set")
+	}
+	clearTimedDisablesForTest()
+	u := NewMewPocketUploader()
+	if !u.Configured() {
+		t.Fatal("not configured")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cleanup-check.mp4")
+	if err := os.WriteFile(path, append([]byte("cleanup-check"), make([]byte, 1024)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link, err := u.UploadWithProgress(path, nil)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	t.Logf("uploaded %s", link)
+
+	resp, err := http.Get(link)
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fresh upload not reachable: %d", resp.StatusCode)
+	}
+
+	if err := DeleteMasterFile(link); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	// Verify against the ORIGIN, not the CDN's copy: a URL that was fetched once
+	// stays in Cloudflare's edge cache for its TTL even after the file is gone
+	// (an uncached URL already 404s a second after the delete — checked live).
+	// A cache-busting query reaches the origin, which is what "deleted from
+	// MewPocket" actually has to mean.
+	code := 0
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		resp, err = http.Get(link + "?cb=" + strconv.FormatInt(time.Now().UnixNano(), 10))
+		if err != nil {
+			t.Fatalf("probe after delete: %v", err)
+		}
+		code = resp.StatusCode
+		resp.Body.Close()
+		if code != http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the origin still serves the file after delete (HTTP %d)", code)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	t.Logf("after delete (origin, cache-busted): HTTP %d", code)
 }

@@ -384,6 +384,7 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 			return err
 		}
 		logf("processing: %s published from journal (%d hosts, no master download)", filename, len(jLinks))
+		cleanupMewPocketMaster(job, logf, warnf)
 		return nil
 	}
 
@@ -518,6 +519,9 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		remuxDur.Milliseconds(), tout.dur.Milliseconds(), uploadDur.Milliseconds(),
 		float64(fileSize)/(1<<20), len(links2))
 	logf("processing: %s uploaded to %d playback hosts and saved", filename, len(links2))
+	// The MewPocket copy was a transfer buffer: the recording is now on the
+	// playback hosts, so free that storage.
+	cleanupMewPocketMaster(job, logf, warnf)
 	pruneCache(cfg)
 	return nil
 }
@@ -1000,3 +1004,82 @@ type uploadLogAdapter struct{ l Logger }
 
 func (u *uploadLogAdapter) Info(format string, a ...any)  { u.l.Info(format, a...) }
 func (u *uploadLogAdapter) Error(format string, a ...any) { u.l.Error(format, a...) }
+
+// ─── MewPocket master cleanup ───────────────────────────────────────────────
+//
+// MewPocket is the transfer buffer of the master tier, not the permanent
+// archive: a recording is copied there when Uploadg cannot serve it (daily API
+// download limit) or refuses it. Once the playback fan-out has landed, that copy
+// has done its job and is deleted — the operator's storage is not a second
+// archive.
+//
+// Default: the copy is deleted after EVERY completed fan-out, including when
+// MewPocket holds the only master (operator decision 2026-12-18: MewPocket is
+// storage to be reclaimed, the playback hosts are the deliverable).
+// MEWPOCKET_KEEP_SOLE_MASTER=1 keeps the copy when it is the only master — the
+// safer choice if you ever want to re-distribute a recording whose playback
+// copies died. MEWPOCKET_DELETE_AFTER_FANOUT=0 disables the cleanup entirely.
+
+// mewPocketCleanupPlan decides what to do with the MewPocket copy from the
+// journal: "" (nothing to do), "keep" (sole master), or the file name to delete.
+func mewPocketCleanupPlan(entries []database.UploadJournal, keepSole bool) (name, action string) {
+	var mpLink string
+	otherMaster := false
+	for _, e := range entries {
+		if e.Status != "success" || e.Link == "" {
+			continue
+		}
+		switch e.Host {
+		case "MewPocket":
+			if mpLink == "" {
+				mpLink = e.Link
+			}
+		case "Uploadg", "Origrid":
+			otherMaster = true
+		}
+	}
+	if mpLink == "" {
+		return "", ""
+	}
+	name = uploader.MewPocketNameFromURL(mpLink)
+	if name == "" {
+		return "", ""
+	}
+	if keepSole && !otherMaster {
+		return name, "keep"
+	}
+	return name, "delete"
+}
+
+// cleanupMewPocketMaster deletes the finished recording's MewPocket copy and
+// records that in the journal, so nothing tries to download the dead link later.
+func cleanupMewPocketMaster(job *database.ProcessingJob, logf, warnf func(string, ...any)) {
+	if strings.TrimSpace(os.Getenv("MEWPOCKET_DELETE_AFTER_FANOUT")) == "0" {
+		return
+	}
+	if job == nil || job.FileHash == "" {
+		return
+	}
+	entries, err := server.LoadJournalByHash(job.FileHash)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	keepSole := strings.TrimSpace(os.Getenv("MEWPOCKET_KEEP_SOLE_MASTER")) == "1"
+	name, action := mewPocketCleanupPlan(entries, keepSole)
+	switch action {
+	case "":
+		return
+	case "keep":
+		logf("processing: %s kept on MewPocket (it is the only master copy — deleting it would leave nothing to re-distribute)", job.Filename)
+		return
+	}
+	if err := uploader.DeleteMasterFile(name); err != nil {
+		warnf("processing: could not delete %s from MewPocket: %v", name, err)
+		return
+	}
+	// Mark the journal row so the download leg never chases a deleted file.
+	if jerr := server.SaveJournalEntry(job.FileHash, job.Filename, "MewPocket", "deleted", "", 0, "removed after fan-out"); jerr != nil {
+		warnf("processing: could not mark the MewPocket copy of %s as deleted: %v", job.Filename, jerr)
+	}
+	logf("processing: %s deleted from MewPocket (fan-out complete, master freed)", job.Filename)
+}

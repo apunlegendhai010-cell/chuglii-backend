@@ -432,3 +432,27 @@ Verified: `go build ./...`, `go vet`, full `go test ./uploader/ ./processnode/
 ./server/ ./channel/` — including `TestArchiveWavesKeepExactlyOneCopy` (normal,
 outage-swapped, and above-tier-cap cases) and
 `TestUploadgDownloadQuotaStateRoundTrip` (publish → read → clear).
+
+---
+
+## 13. Post-fan-out cleanup: the MewPocket copy is deleted (2026-12-18 19:40Z)
+
+MewPocket is treated as **transfer storage**, not a second archive. As soon as a
+recording is safe on the playback hosts, the processor deletes its MewPocket copy:
+
+* `processJob` calls `cleanupMewPocketMaster()` after **both** success paths — a
+  normal fan-out and the publish-from-journal fast path.
+* The journal row is rewritten to `status="deleted"` (link cleared), so the
+  download leg never chases a dead URL and a future retry may re-archive there
+  if needed.
+* Knobs: `MEWPOCKET_DELETE_AFTER_FANOUT=0` (off), `MEWPOCKET_KEEP_SOLE_MASTER=1`
+  (keep the copy when MewPocket holds the only master — the safer choice if you
+  want to re-distribute a recording whose playback copies died).
+
+Verified live: upload → probe 200 → `deletefiles` → **origin 404** (cache-busted
+probe) within a second, and `Removed 0 file(s).` is now treated as an error
+instead of a silent no-op. One CDN caveat: a URL that was *already fetched* stays
+in Cloudflare's edge cache for its TTL (`immutable`, long) even though the file is
+gone from the hub — an uncached URL 404s immediately, a cached one serves a stale
+copy until eviction. Purging that would need the hub to purge the exact URL on
+delete (its own `edgePurge` path, operator side).

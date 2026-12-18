@@ -682,8 +682,15 @@ func (u *MewPocketUploader) Delete(names []string) error {
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, mewPocketMaxFieldLen))
 		resp.Body.Close()
+		text := strings.TrimSpace(string(raw))
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("mewpocket delete: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			return fmt.Errorf("mewpocket delete: status %d: %s", resp.StatusCode, text)
+		}
+		// "Removed 0 file(s)." means the hub did not match the name (wrong owner
+		// or already gone). Surface it: silently keeping a copy defeats the whole
+		// point of the post-fan-out cleanup.
+		if strings.Contains(text, "Removed 0 file(s)") {
+			return fmt.Errorf("mewpocket delete: hub removed 0 files (%s)", strings.Join(names[start:end], " "))
 		}
 	}
 	return nil
@@ -781,4 +788,24 @@ func snippetText(b []byte) string {
 		s = s[:200] + "…"
 	}
 	return s
+}
+
+// MewPocketNameFromURL exposes the archive file name (name WITH extension) of a
+// MewPocket link — the key the delete/album endpoints expect.
+func MewPocketNameFromURL(link string) string { return mewPocketNameFromURL(link) }
+
+// DeleteMasterFile removes one archived master by its link. Used by the
+// processing node once the playback fan-out has landed: the MewPocket copy is a
+// transfer buffer, not the permanent archive, so it is dropped as soon as the
+// recording is safe on the playback hosts.
+func DeleteMasterFile(link string) error {
+	name := mewPocketNameFromURL(link)
+	if name == "" {
+		return fmt.Errorf("mewpocket: no file name in %q", link)
+	}
+	u := NewMewPocketUploader()
+	if !u.Configured() {
+		return fmt.Errorf("mewpocket: not configured")
+	}
+	return u.Delete([]string{name})
 }
