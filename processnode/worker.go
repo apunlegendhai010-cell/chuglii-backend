@@ -121,6 +121,11 @@ func (c *Config) cacheDir() string   { return filepath.Join(c.WorkDir, "cache") 
 // activeJobCount is reported in the node heartbeat as current_load.
 var activeJobCount atomic.Int32
 
+// uploadgQuotaStatePublished is set when this session published an Uploadg
+// download-quota outage to the fleet state, so the "quota is over" write only
+// happens once instead of on every completed job.
+var uploadgQuotaStatePublished atomic.Bool
+
 // Run is the processing node main loop. It never records and holds no
 // channel: it heartbeats as a role='processor' node, claims queued jobs from
 // processing_queue, downloads the master copy, processes and uploads it.
@@ -263,6 +268,8 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				// instead. One copy either way — never two.
 				if perr := server.PublishUploadgDownloadQuotaState(until, "pat_download_limit_exceeded"); perr != nil {
 					cfg.Logger.Warn("[%s] could not publish the quota state: %v", cfg.NodeID, perr)
+				} else {
+					uploadgQuotaStatePublished.Store(true)
 				}
 				if rerr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rerr != nil {
 					cfg.Logger.Warn("[%s/w%d] release job %s: %v", cfg.NodeID, idx, job.Filename, rerr)
@@ -423,9 +430,13 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		return fmt.Errorf("master file missing after download: %w", err)
 	}
 	logf("processing: %s master ready (%d bytes) in %s", filename, st0.Size(), downloadDur.Round(time.Millisecond))
-	// The download leg works again — let the recorders return to Uploadg.
-	if cerr := server.ClearUploadgDownloadQuotaState(); cerr != nil {
-		warnf("processing: could not clear the Uploadg quota state: %v", cerr)
+	// The download leg works again — let the recorders return to Uploadg. Only
+	// write when this process actually published an outage, so a healthy day
+	// costs zero extra database writes per recording.
+	if uploadgQuotaStatePublished.CompareAndSwap(true, false) {
+		if cerr := server.ClearUploadgDownloadQuotaState(); cerr != nil {
+			warnf("processing: could not clear the Uploadg quota state: %v", cerr)
+		}
 	}
 
 	// ── 4. ffmpeg process (faststart MP4 remux, optional CRF transcode) ──

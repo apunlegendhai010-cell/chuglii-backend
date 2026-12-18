@@ -145,6 +145,13 @@ jobs:
           UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
           ORIGRID_API_KEY: ${{ secrets.ORIGRID_API_KEY }}
           FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
+          # MewPocket transfer tier. Downloading a master needs nothing (links in
+          # the journal are public), but DELETING the finished copy after the
+          # fan-out authenticates with the archive account — without these the
+          # cleanup silently warns and the storage is never reclaimed.
+          MEWPOCKET_BASE_URL: ${{ secrets.MEWPOCKET_BASE_URL || 'https://mew-pocket.de5.net' }}
+          MEWPOCKET_USERHASH: ${{ secrets.MEWPOCKET_USERHASH }}
+          MEWPOCKET_TOKEN: ${{ secrets.MEWPOCKET_TOKEN }}
           # PeeStream is an upload-only cold-copy master (never deletes).
           PEESTREAM_API_KEY: ${{ secrets.PEESTREAM_API_KEY }}
           # Stream Origin: upload-only cold-copy master (kept forever, original quality).
