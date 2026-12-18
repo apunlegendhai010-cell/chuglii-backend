@@ -35,6 +35,7 @@ type MultiImageUploader struct {
 	imgbox    *ImgboxUploader
 	imgbb     *ImgBBUploader
 	imgpile   *ImgPileUploader
+	mewpocket *MewPocketUploader
 	skipHosts map[string]bool // hosts to skip in UploadToAll
 }
 
@@ -70,6 +71,7 @@ func NewMultiImageUploader() *MultiImageUploader {
 		imgbox:    NewImgboxUploader(),
 		imgbb:     NewImgBBUploader(),
 		imgpile:   NewImgPileUploader(),
+		mewpocket: NewMewPocketUploader(),
 	}
 }
 
@@ -190,7 +192,7 @@ func (m *MultiImageUploader) Upload(filePath string) (url, host string, err erro
 		}
 		imgboxErr := err
 
-		// ImgBB — absolute last resort
+		// ImgBB — absolute last resort among the free hosts
 		if m.imgbb.keys.count() > 0 {
 			url, err = uploadWithRetries(3, "ImgBB", func() (string, error) {
 				return m.imgbb.Upload(filePath)
@@ -199,9 +201,17 @@ func (m *MultiImageUploader) Upload(filePath string) (url, host string, err erro
 				return url, "ImgBB", nil
 			}
 			imgbbErr := err
-			return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgchest: %v, imgpile: %v, imgbox: %v, imgbb: %v)", catboxErr, pixhostErr, freeimageErr, imgchestErr, imgpileErr, imgboxErr, imgbbErr)
+			if u, e := m.tryMewPocket(filePath); e == nil {
+				return u, "MewPocket", nil
+			} else {
+				return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgchest: %v, imgpile: %v, imgbox: %v, imgbb: %v, mewpocket: %v)", catboxErr, pixhostErr, freeimageErr, imgchestErr, imgpileErr, imgboxErr, imgbbErr, e)
+			}
 		}
-		return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgchest: %v, imgpile: %v, imgbox: %v)", catboxErr, pixhostErr, freeimageErr, imgchestErr, imgpileErr, imgboxErr)
+		if u, e := m.tryMewPocket(filePath); e == nil {
+			return u, "MewPocket", nil
+		} else {
+			return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgchest: %v, imgpile: %v, imgbox: %v, mewpocket: %v)", catboxErr, pixhostErr, freeimageErr, imgchestErr, imgpileErr, imgboxErr, e)
+		}
 	}
 
 	// ImgPile — token host, tried when ImgChest is not configured
@@ -227,7 +237,7 @@ func (m *MultiImageUploader) Upload(filePath string) (url, host string, err erro
 	}
 	imgboxErr := err
 
-	// ImgBB — absolute last resort
+	// ImgBB — absolute last resort among the free hosts
 	if m.imgbb.keys.count() > 0 {
 		url, err = uploadWithRetries(3, "ImgBB", func() (string, error) {
 			return m.imgbb.Upload(filePath)
@@ -236,10 +246,30 @@ func (m *MultiImageUploader) Upload(filePath string) (url, host string, err erro
 			return url, "ImgBB", nil
 		}
 		imgbbErr := err
-		return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgpile: %v, imgbox: %v, imgbb: %v)", catboxErr, pixhostErr, freeimageErr, imgpileErr, imgboxErr, imgbbErr)
+		if u, e := m.tryMewPocket(filePath); e == nil {
+			return u, "MewPocket", nil
+		} else {
+			return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgpile: %v, imgbox: %v, imgbb: %v, mewpocket: %v)", catboxErr, pixhostErr, freeimageErr, imgpileErr, imgboxErr, imgbbErr, e)
+		}
 	}
 
-	return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgpile: %v, imgbox: %v)", catboxErr, pixhostErr, freeimageErr, imgpileErr, imgboxErr)
+	if u, e := m.tryMewPocket(filePath); e == nil {
+		return u, "MewPocket", nil
+	} else {
+		return "", "", fmt.Errorf("catbox: %w (pixhost: %v, freeimage.host: %v, imgpile: %v, imgbox: %v, mewpocket: %v)", catboxErr, pixhostErr, freeimageErr, imgpileErr, imgboxErr, e)
+	}
+}
+
+// tryMewPocket is the last leg of the image fallback chain: our own host, and
+// the only one that keeps working on a day when the free image hosts block the
+// datacenter egress (Catbox 412 "Invalid uploader" + Pixhost 500 bursts on
+// 2026-12-18 failed EVERY thumbnail round and, because a missing thumbnail then
+// failed the whole job, threw away finished video uploads).
+func (m *MultiImageUploader) tryMewPocket(filePath string) (string, error) {
+	if m.mewpocket == nil || !m.mewpocket.Configured() {
+		return "", fmt.Errorf("mewpocket: not configured")
+	}
+	return m.mewpocket.Upload(filePath)
 }
 
 // tryImgChest runs the ImgChest leg of the image fallback chain with the
@@ -334,6 +364,12 @@ func (m *MultiImageUploader) configuredImageHosts(filePath string) []hostJob {
 	}
 	if m.imgbb.keys.count() > 0 {
 		addJob("ImgBB", m.imgbb.Upload)
+	}
+	// MewPocket last: our own host, so it is the only guaranteed-working
+	// fallback on a day when Catbox 412s and Pixhost 500s (2026-12-18 killed
+	// every thumbnail round that way). It posts the file into the image album.
+	if m.mewpocket != nil && m.mewpocket.Configured() {
+		addJob("MewPocket", m.mewpocket.Upload)
 	}
 	return jobs
 }
@@ -527,7 +563,7 @@ func (s *imageUploadSession) snapshot() []ImageUploadResult {
 // fast success from a fallback-only host (ImgChest/ImgPile/Imgbox/ImgBB).
 func isPreferredPrimaryHost(host string) bool {
 	switch host {
-	case "Catbox", "Pixhost", "freeimage.host":
+	case "Catbox", "Pixhost", "freeimage.host", "MewPocket":
 		return true
 	}
 	return false

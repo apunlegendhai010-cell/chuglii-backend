@@ -127,7 +127,14 @@ jobs:
       MEWPOCKET_BASE_URL: ${{ secrets.MEWPOCKET_BASE_URL || 'https://mew-pocket.de5.net' }}
       MEWPOCKET_USERHASH: ${{ secrets.MEWPOCKET_USERHASH }}
       MEWPOCKET_TOKEN: ${{ secrets.MEWPOCKET_TOKEN }}
-      MEWPOCKET_MAX_FILE: ${{ secrets.MEWPOCKET_MAX_FILE || '8gb' }}
+      # Per-file ceiling for the tier. Matches the instance's HF_MAX_OBJECT_SIZE
+      # (2 GiB today): files above it are SKIPPED for this host, not failed, so
+      # the Uploadg copy still happens. Raise both together.
+      MEWPOCKET_MAX_FILE: ${{ secrets.MEWPOCKET_MAX_FILE || '2gb' }}
+      # Two albums on the host: masters (videos) and thumbnails/sprites/previews
+      # (images). Files are grouped automatically after every upload.
+      MEWPOCKET_ALBUM_VIDEO: ${{ secrets.MEWPOCKET_ALBUM_VIDEO || 'wtle11' }}
+      MEWPOCKET_ALBUM_IMAGE: ${{ secrets.MEWPOCKET_ALBUM_IMAGE || 'hn57i2' }}
 
     steps:
       - uses: actions/checkout@v5

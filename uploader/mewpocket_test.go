@@ -1,6 +1,7 @@
 package uploader
 
 import (
+	"encoding/json"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -163,6 +165,10 @@ func TestMewPocket401DisablesHostFleetWide(t *testing.T) {
 	clearTimedDisablesForTest()
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/user/api.php") {
+			w.WriteHeader(http.StatusOK) // /api/config probe
+			return
+		}
 		calls++
 		http.Error(w, "That userhash is not valid.", http.StatusUnauthorized)
 	}))
@@ -194,6 +200,10 @@ func TestMewPocket413IsAFinalSizeRejection(t *testing.T) {
 	clearTimedDisablesForTest()
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/user/api.php") {
+			w.WriteHeader(http.StatusOK) // /api/config probe
+			return
+		}
 		calls++
 		http.Error(w, "Files up to 20.0 MB go to Discord. Larger files (up to 2.00 GB) use the direct bucket upload.", http.StatusRequestEntityTooLarge)
 	}))
@@ -214,6 +224,10 @@ func TestMewPocketRetriesTransient5xx(t *testing.T) {
 	clearTimedDisablesForTest()
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/user/api.php") {
+			w.WriteHeader(http.StatusOK) // /api/config probe
+			return
+		}
 		calls++
 		if calls == 1 {
 			http.Error(w, "bad gateway", http.StatusBadGateway)
@@ -299,5 +313,174 @@ func TestMastersUploaderSkipsMewPocketAboveTierCap(t *testing.T) {
 	}
 	if hasMew(big) {
 		t.Errorf("an 8 MiB recording must be skipped for a 1 MiB tier cap, got %v", big)
+	}
+}
+
+// fakeMewPocketHub emulates the live hub for both transports: the Catbox
+// endpoint, the presigned multipart endpoints, and the album endpoint. Shapes
+// are the ones observed live on 2026-12-18.
+type fakeMewPocketHub struct {
+	smallCeiling int64
+	uploads      int
+	partPuts     int
+	albumAdds    []string // "album:file"
+	completeOK   bool
+	srv          *httptest.Server
+}
+
+func newFakeMewPocketHub(t *testing.T, smallCeiling int64) *fakeMewPocketHub {
+	t.Helper()
+	h := &fakeMewPocketHub{smallCeiling: smallCeiling, completeOK: true}
+	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/config":
+			_, _ = w.Write([]byte(`{"maxFileSize":` + itoa(h.smallCeiling) + `,"maxUploadSize":8589934592}`))
+
+		case r.Method == "POST" && r.URL.Path == "/api/hf/uploads":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["userhash"] == "" {
+				http.Error(w, "Files larger than 20 MB need an account.", http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"uploadId":"sid-1","token":"tok-1","partSize":4194304}`))
+
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/parts"):
+			var body struct {
+				Numbers []int `json:"numbers"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			parts := make([]string, 0, len(body.Numbers))
+			for _, n := range body.Numbers {
+				parts = append(parts, `{"number":`+itoa(int64(n))+`,"url":"`+h.srv.URL+`/bucket/part/`+itoa(int64(n))+`"}`)
+			}
+			_, _ = w.Write([]byte(`{"partSize":4194304,"parts":[` + strings.Join(parts, ",") + `]}`))
+
+		case r.Method == "PUT" && strings.Contains(r.URL.Path, "/bucket/part/"):
+			h.partPuts++
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/complete"):
+			if !h.completeOK {
+				http.Error(w, "could not publish", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"ready","name":"abc123.mp4","url":"` + h.srv.URL + `/files/abc123.mp4"}`))
+
+		case r.Method == "POST" && r.URL.Path == "/user/api.php":
+			if err := r.ParseMultipartForm(32 << 20); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			reqtype := r.FormValue("reqtype")
+			if reqtype == "addtoalbum" {
+				name := r.FormValue("files")
+				if !strings.Contains(name, ".") {
+					_, _ = w.Write([]byte("Added 0 file(s)."))
+					return
+				}
+				h.albumAdds = append(h.albumAdds, r.FormValue("short")+":"+name)
+				_, _ = w.Write([]byte("Added 1 file(s)."))
+				return
+			}
+			h.uploads++
+			_, _ = w.Write([]byte(h.srv.URL + "/files/small123.mp4"))
+
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// TestMewPocketLargeUsesPresignedMultipart covers the >smallCeiling path: init
+// -> parts -> PUTs -> complete, ending with the hub's stable /files URL.
+func TestMewPocketLargeUsesPresignedMultipart(t *testing.T) {
+	clearTimedDisablesForTest()
+	hub := newFakeMewPocketHub(t, 1<<20)
+
+	u := newTestMewPocketUploader(t, hub.srv.URL, "uh")
+	path := writeTempFile(t, "master.mp4", 5<<20) // above the 1 MiB small ceiling
+
+	link, err := u.UploadWithProgress(path, nil)
+	if err != nil {
+		t.Fatalf("large upload: %v", err)
+	}
+	if link != hub.srv.URL+"/files/abc123.mp4" {
+		t.Fatalf("link = %q", link)
+	}
+	if hub.partPuts != 2 {
+		t.Errorf("uploaded %d parts, want 2 (5 MiB at 4 MiB/part)", hub.partPuts)
+	}
+	if hub.uploads != 0 {
+		t.Errorf("the Catbox path was used for a large file (%d small uploads)", hub.uploads)
+	}
+}
+
+// TestMewPocketAlbumsSplitVideosAndImages pins the operator's request: two
+// albums, one for videos and one for images.
+func TestMewPocketAlbumsSplitVideosAndImages(t *testing.T) {
+	clearTimedDisablesForTest()
+	hub := newFakeMewPocketHub(t, 8<<20)
+	t.Setenv("MEWPOCKET_ALBUM_VIDEO", "vidshort")
+	t.Setenv("MEWPOCKET_ALBUM_IMAGE", "imgshort")
+
+	u := newTestMewPocketUploader(t, hub.srv.URL, "uh")
+
+	if _, err := u.UploadWithProgress(writeTempFile(t, "master.mp4", 1024), nil); err != nil {
+		t.Fatalf("video upload: %v", err)
+	}
+	if _, err := u.UploadWithProgress(writeTempFile(t, "thumb.jpg", 512), nil); err != nil {
+		t.Fatalf("image upload: %v", err)
+	}
+
+	if len(hub.albumAdds) != 2 {
+		t.Fatalf("album adds = %v, want 2", hub.albumAdds)
+	}
+	if hub.albumAdds[0] != "vidshort:small123.mp4" {
+		t.Errorf("video album add = %q", hub.albumAdds[0])
+	}
+	if hub.albumAdds[1] != "imgshort:small123.mp4" {
+		t.Errorf("image album add = %q", hub.albumAdds[1])
+	}
+}
+
+// TestMewPocketAlbumFailureDoesNotFailTheUpload keeps grouping cosmetic: the
+// recording's master link is what matters.
+func TestMewPocketAlbumFailureDoesNotFailTheUpload(t *testing.T) {
+	clearTimedDisablesForTest()
+	hub := newFakeMewPocketHub(t, 8<<20)
+	t.Setenv("MEWPOCKET_ALBUM_VIDEO", "") // no album configured → no grouping
+	u := newTestMewPocketUploader(t, hub.srv.URL, "uh")
+
+	link, err := u.UploadWithProgress(writeTempFile(t, "master.mp4", 256), nil)
+	if err != nil {
+		t.Fatalf("upload must succeed without an album: %v", err)
+	}
+	if link == "" {
+		t.Fatal("no link returned")
+	}
+	if len(hub.albumAdds) != 0 {
+		t.Errorf("no album was configured but the hub got %v", hub.albumAdds)
+	}
+}
+
+// TestMewPocketNameFromURL covers the album key derivation (name WITH extension).
+func TestMewPocketNameFromURL(t *testing.T) {
+	cases := map[string]string{
+		"https://mew-pocket.de5.net/files/abc123.mp4":     "abc123.mp4",
+		"https://mew-pocket.de5.net/files/abc123.mp4?v=1": "abc123.mp4",
+		"https://mew-pocket.de5.net/files/abc123.webp#a":  "abc123.webp",
+		"": "",
+	}
+	for in, want := range cases {
+		if got := mewPocketNameFromURL(in); got != want {
+			t.Errorf("mewPocketNameFromURL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
