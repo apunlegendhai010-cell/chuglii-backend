@@ -456,3 +456,38 @@ in Cloudflare's edge cache for its TTL (`immutable`, long) even though the file 
 gone from the hub — an uncached URL 404s immediately, a cached one serves a stale
 copy until eviction. Purging that would need the hub to purge the exact URL on
 delete (its own `edgePurge` path, operator side).
+
+### 13a. Exact lifecycle now: one stored copy at every moment
+
+```
+recorder  ── Uploadg OK ──────────────►  Uploadg  (permanent)          ─┐
+          └─ Uploadg blocked ─────────►  MewPocket (transfer)           │
+                                                   │                    │
+node-6    download master ◄────────────────────────┘                    │
+          fan-out to 8-10 playback hosts ────────────────────────────────┤
+          MewPocket is the ONLY master?                                  │
+            yes → upload it to Uploadg (the file is local, and Uploadg's │
+                  *uploads* work even while its reads are quota-blocked) │
+                  landed? → delete the MewPocket copy                    │
+                  failed? → KEEP it and log why                          │
+            no  → delete the MewPocket copy immediately                  │
+```
+
+Verified live end to end (2026-12-18 21:0xZ): MewPocket upload → promote to
+`https://uploadg.com/drive/s/...` → transfer copy deleted, all in 12 s.
+
+Why this is better than either extreme:
+* deleting a sole MewPocket master leaves zero masters — nothing to re-distribute
+  when a playback host purges (and hosts here do die), while the site keeps
+  serving eight links that look fine until they don't;
+* keeping it is unbounded storage on the operator's host;
+* promoting keeps **exactly one** stored copy and Uploadg's role as the archive,
+  at the cost of one extra upload for the files that had to go through MewPocket.
+
+Uploadg ingest volume is unchanged: the file that used to be uploaded by the
+recorder is now uploaded by node-6 instead. Promotion is skipped (copy kept,
+reason logged) when there is no `UPLOADG_TOKEN`, no local master, or the upload
+errors — a failed promote never fails the job.
+
+Escape hatches: `MEWPOCKET_DELETE_AFTER_FANOUT=0` (keep transfer copies),
+`MEWPOCKET_KEEP_SOLE_MASTER=1` (never promote, just keep the sole master).

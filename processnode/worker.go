@@ -391,7 +391,12 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 			return err
 		}
 		logf("processing: %s published from journal (%d hosts, no master download)", filename, len(jLinks))
-		cleanupMewPocketMaster(job, logf, warnf)
+		// Promote from the persisted master cache if it survived the last run.
+		cached := cacheFilePath(cfg, job)
+		if st, serr := os.Stat(cached); serr != nil || st.Size() == 0 {
+			cached = ""
+		}
+		cleanupMewPocketMaster(job, cached, logf, warnf)
 		return nil
 	}
 
@@ -532,7 +537,7 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	logf("processing: %s uploaded to %d playback hosts and saved", filename, len(links2))
 	// The MewPocket copy was a transfer buffer: the recording is now on the
 	// playback hosts, so free that storage.
-	cleanupMewPocketMaster(job, logf, warnf)
+	cleanupMewPocketMaster(job, processedPath, logf, warnf)
 	pruneCache(cfg)
 	return nil
 }
@@ -1062,9 +1067,21 @@ func mewPocketCleanupPlan(entries []database.UploadJournal, keepSole bool) (name
 	return name, "delete"
 }
 
-// cleanupMewPocketMaster deletes the finished recording's MewPocket copy and
-// records that in the journal, so nothing tries to download the dead link later.
-func cleanupMewPocketMaster(job *database.ProcessingJob, logf, warnf func(string, ...any)) {
+// cleanupMewPocketMaster frees the finished recording's MewPocket copy.
+//
+// The copy is transfer storage, not the archive, so it goes as soon as the
+// recording has a master elsewhere. When MewPocket is holding the ONLY master
+// (the recorder archived there because Uploadg refused the file), the master is
+// first MOVED to Uploadg — the file is still in the local cache, and Uploadg
+// accepts uploads even while its API reads are quota-blocked — and only then is
+// the transfer copy dropped. That keeps exactly one stored copy at every moment
+// and keeps Uploadg as the permanent archive.
+//
+// If the promotion cannot run (no local copy, no UPLOADG_TOKEN, upload failure)
+// the MewPocket copy is KEPT and the reason logged: a dead link with eight
+// playback copies and no master is worse than a temp file.
+// MEWPOCKET_DELETE_AFTER_FANOUT=0 disables the cleanup entirely.
+func cleanupMewPocketMaster(job *database.ProcessingJob, localPath string, logf, warnf func(string, ...any)) {
 	if strings.TrimSpace(os.Getenv("MEWPOCKET_DELETE_AFTER_FANOUT")) == "0" {
 		return
 	}
@@ -1081,8 +1098,13 @@ func cleanupMewPocketMaster(job *database.ProcessingJob, logf, warnf func(string
 	case "":
 		return
 	case "keep":
-		logf("processing: %s kept on MewPocket (it is the only master copy — deleting it would leave nothing to re-distribute)", job.Filename)
-		return
+		if keepSole {
+			logf("processing: %s kept on MewPocket (MEWPOCKET_KEEP_SOLE_MASTER=1 — it is the only master copy)", job.Filename)
+			return
+		}
+		if !promoteSoleMasterToUploadg(job, localPath, logf, warnf) {
+			return
+		}
 	}
 	if err := uploader.DeleteMasterFile(name); err != nil {
 		warnf("processing: could not delete %s from MewPocket: %v", name, err)
@@ -1093,4 +1115,30 @@ func cleanupMewPocketMaster(job *database.ProcessingJob, logf, warnf func(string
 		warnf("processing: could not mark the MewPocket copy of %s as deleted: %v", job.Filename, jerr)
 	}
 	logf("processing: %s deleted from MewPocket (fan-out complete, master freed)", job.Filename)
+}
+
+// promoteSoleMasterToUploadg moves a MewPocket-only master into the permanent
+// archive. It reports whether the recording now has a master elsewhere, i.e.
+// whether the transfer copy may be deleted.
+func promoteSoleMasterToUploadg(job *database.ProcessingJob, localPath string, logf, warnf func(string, ...any)) bool {
+	if !uploader.UploadgTokenConfigured() {
+		logf("processing: %s kept on MewPocket (no UPLOADG_TOKEN here, so it cannot be moved to the permanent archive)", job.Filename)
+		return false
+	}
+	path := localPath
+	if st, err := os.Stat(path); path == "" || err != nil || st.Size() == 0 {
+		logf("processing: %s kept on MewPocket (no local master to promote)", job.Filename)
+		return false
+	}
+	up := uploader.NewUploadgUploader(os.Getenv("UPLOADG_TOKEN"))
+	link, err := up.UploadWithProgress(path, nil)
+	if err != nil || strings.TrimSpace(link) == "" {
+		warnf("processing: %s kept on MewPocket (could not move it to Uploadg: %v)", job.Filename, err)
+		return false
+	}
+	if jerr := server.SaveJournalEntry(job.FileHash, job.Filename, "Uploadg", "success", link, 0, "promoted from MewPocket after fan-out"); jerr != nil {
+		warnf("processing: %s is on Uploadg but the journal did not record it: %v", job.Filename, jerr)
+	}
+	logf("processing: %s moved from MewPocket to Uploadg (permanent archive) — transfer copy will be dropped", job.Filename)
+	return true
 }

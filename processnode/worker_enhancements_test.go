@@ -151,9 +151,11 @@ func TestMewPocketCleanupPlan(t *testing.T) {
 		t.Fatalf("with a permanent Uploadg copy: got (%q,%q), want (abc123.mp4,delete)", name, action)
 	}
 
-	// MewPocket only: deleted by default — the operator wants the storage back.
+	// MewPocket only: NOT deleted straight away. The planner reports "delete"
+	// with the safety rule off, but the caller promotes the master to Uploadg
+	// first and only deletes once that landed (see TestPromotionKeepsMasterOnFailure).
 	if _, action = mewPocketCleanupPlan(journal([2]string{"MewPocket", "success"}), false); action != "delete" {
-		t.Fatalf("sole master must be deleted by default, got %q", action)
+		t.Fatalf("a sole MewPocket master must be queued for the promote-then-delete path, got %q", action)
 	}
 
 	// MewPocket only with MEWPOCKET_KEEP_SOLE_MASTER=1: kept (re-distribute safety).
@@ -174,4 +176,40 @@ func TestMewPocketCleanupPlan(t *testing.T) {
 	), false); action != "" {
 		t.Fatalf("a failed MewPocket row must not trigger a delete, got %q", action)
 	}
+}
+
+// TestPromotionKeepsMasterOnFailure pins the rule that matters: if the master
+// cannot be moved into the permanent archive, the MewPocket copy stays. A
+// recording with eight playback links and no master cannot be re-distributed.
+func TestPromotionKeepsMasterOnFailure(t *testing.T) {
+	dir := t.TempDir()
+
+	// No UPLOADG_TOKEN in this environment: promotion must decline, not panic.
+	t.Setenv("UPLOADG_TOKEN", "")
+	if promoteSoleMasterToUploadg(&database.ProcessingJob{FileHash: "h", Filename: "f.mp4"}, filepath.Join(dir, "missing.mp4"), func(string, ...any) {}, func(string, ...any) {}) {
+		t.Fatal("without a token the promotion must decline")
+	}
+
+	// Token present but no local file: still decline, never delete.
+	t.Setenv("UPLOADG_TOKEN", "fake")
+	if promoteSoleMasterToUploadg(&database.ProcessingJob{FileHash: "h", Filename: "f.mp4"}, filepath.Join(dir, "missing.mp4"), func(string, ...any) {}, func(string, ...any) {}) {
+		t.Fatal("without a local master the promotion must decline")
+	}
+
+	// A zero-byte cache file is not a master either.
+	empty := filepath.Join(dir, "empty.mp4")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if promoteSoleMasterToUploadg(&database.ProcessingJob{FileHash: "h", Filename: "f.mp4"}, empty, func(string, ...any) {}, func(string, ...any) {}) {
+		t.Fatal("an empty file must not be promoted")
+	}
+}
+
+// TestCleanupSkipsWhenDisabled: MEWPOCKET_DELETE_AFTER_FANOUT=0 leaves the copy.
+func TestCleanupSkipsWhenDisabled(t *testing.T) {
+	t.Setenv("MEWPOCKET_DELETE_AFTER_FANOUT", "0")
+	// Nothing to assert beyond "does not delete / does not panic": the journal
+	// lookup needs a database, so an early return is the only safe behaviour.
+	cleanupMewPocketMaster(&database.ProcessingJob{FileHash: "h", Filename: "f.mp4"}, "", func(string, ...any) {}, func(string, ...any) {})
 }
