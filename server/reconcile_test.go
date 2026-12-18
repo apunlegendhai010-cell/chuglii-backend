@@ -392,3 +392,137 @@ func TestReconcileMissingUploadLinksSkipsMasterArchiveHosts(t *testing.T) {
 		t.Fatalf("posted %d upload_links from master-archive hosts: %v", len(posted), posted)
 	}
 }
+
+// TestReconcileSweepsRecentWhenZeroLinkPageIsSaturated reproduces the 2026-12-18
+// starvation: recordings_without_upload_links() answered with a full 1000-row
+// page of OLD filenames (PostgREST's max-rows, no ORDER BY in the function), so
+// the recent recordings — whose fan-out links were already journaled — were
+// never part of the sweep and the site had no new playback links for 17 h.
+// The sweep must fall back to a newest-first window and repair them.
+func TestReconcileSweepsRecentWhenZeroLinkPageIsSaturated(t *testing.T) {
+	prevConfig, prevClient := Config, dbClient
+	cacheClear()
+	// This test exercises the canary successfully, so clear the cached outcome
+	// afterwards — later tests assert on the write-path being unknown/broken.
+	writePathErr, writePathCheckedAt = nil, time.Time{}
+	defer func() {
+		Config, dbClient = prevConfig, prevClient
+		writePathErr, writePathCheckedAt = nil, time.Time{}
+		cacheClear()
+	}()
+
+	const (
+		recentStranded = "fresh_2026-12-18_10-00-00.mp4"
+		recentLinked   = "already_2026-12-18_11-00-00.mp4"
+		recentLink     = "https://vidara.so/e/fresh"
+	)
+
+	old := make([]map[string]string, 0, database.NoHostsPageCap) // saturated page
+	for i := 0; i < database.NoHostsPageCap; i++ {
+		old = append(old, map[string]string{"filename": "ancient_2026-09-01_00-00-00.mp4"})
+	}
+
+	var (
+		mu             sync.Mutex
+		recentQueries  int
+		lookedUpNames  []string
+		posted         []database.UploadLink
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, noHostRPC):
+			_ = json.NewEncoder(w).Encode(old)
+
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/recordings"):
+			if strings.Contains(r.URL.RawQuery, "created_at=gte.") {
+				mu.Lock()
+				recentQueries++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode([]map[string]string{
+					{"id": "rec-recent-stranded", "filename": recentStranded},
+					{"id": "rec-recent-linked", "filename": recentLinked},
+				})
+				return
+			}
+			names := filenamesInFilter(r)
+			mu.Lock()
+			lookedUpNames = append(lookedUpNames, names...)
+			mu.Unlock()
+			rows := make([]map[string]string, 0, len(names))
+			for _, name := range names {
+				rows = append(rows, map[string]string{"id": "rec-" + name, "filename": name})
+			}
+			_ = json.NewEncoder(w).Encode(rows)
+
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/upload_links"):
+			if strings.Contains(r.URL.RawQuery, "recording_id=in.") {
+				// The already-linked recent recording has its row; the stranded
+				// one does not.
+				_ = json.NewEncoder(w).Encode([]map[string]string{{"recording_id": "rec-recent-linked"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]string{})
+
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/upload_journal"):
+			_ = json.NewEncoder(w).Encode([]database.UploadJournal{{
+				FileHash:  "hash-recent",
+				Filename:  recentStranded,
+				Host:      "Vidara",
+				Status:    "success",
+				Link:      recentLink,
+				CreatedAt: "2026-12-18T12:00:00Z",
+				UpdatedAt: "2026-12-18T12:00:00Z",
+			}})
+
+		case r.Method == "DELETE" && strings.HasSuffix(r.URL.Path, "/upload_links"):
+			_, _ = w.Write([]byte(`[]`))
+
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/upload_links"):
+			var link database.UploadLink
+			_ = json.NewDecoder(r.Body).Decode(&link)
+			if link.Host == probeUploadLinkHost {
+				// Write-path canary probe: acknowledged, not counted.
+				_ = json.NewEncoder(w).Encode([]database.UploadLink{link})
+				return
+			}
+			mu.Lock()
+			posted = append(posted, link)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]database.UploadLink{link})
+
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	Config = &entity.Config{SupabaseURL: srv.URL, SupabaseAPIKey: "test-key"}
+	dbClient = nil
+
+	if restored := ReconcileMissingUploadLinks(); restored != 1 {
+		t.Fatalf("restored = %d, want 1 (the recent recording whose fan-out was journaled)", restored)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if recentQueries == 0 {
+		t.Fatal("sweep never scanned the recent window, so a saturated zero-link page still starves new recordings")
+	}
+	found := false
+	for _, n := range lookedUpNames {
+		if n == recentStranded {
+			found = true
+		}
+		if n == recentLinked {
+			t.Errorf("looked up %s, which already has upload links", n)
+		}
+	}
+	if !found {
+		t.Errorf("recent stranded recording was not part of the sweep: %v", lookedUpNames)
+	}
+	if len(posted) != 1 || posted[0].RecordingID != "rec-"+recentStranded || posted[0].Host != "Vidara" {
+		t.Errorf("posted = %+v, want one Vidara link for %s", posted, recentStranded)
+	}
+}

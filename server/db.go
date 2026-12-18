@@ -1885,6 +1885,32 @@ func DeleteJournalByHash(fileHash string) error {
 	return client.DeleteJournalByHash(fileHash)
 }
 
+const (
+	// reconcileRecentWindow is how far back the recent-first scan looks when the
+	// zero-link RPC page is saturated. Two days covers the whole backlog of a
+	// stalled processor without walking the entire 27k-recording table.
+	reconcileRecentWindow = 48 * time.Hour
+	// reconcileRecentLimit bounds that scan (recordings, newest first).
+	reconcileRecentLimit = 2000
+)
+
+// mergeNewestFirst puts the recent filenames first, then the rest, preserving
+// order and dropping duplicates.
+func mergeNewestFirst(recent, older []string) []string {
+	seen := make(map[string]bool, len(recent)+len(older))
+	out := make([]string, 0, len(recent)+len(older))
+	for _, list := range [][]string{recent, older} {
+		for _, name := range list {
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // ReconcileMissingUploadLinks restores upload_links rows for recordings whose
 // metadata was saved but whose per-host link save never landed, rebuilding
 // them from upload-journal successes that carry a persisted download link.
@@ -1945,6 +1971,23 @@ func ReconcileMissingUploadLinks() int {
 			fmt.Printf("[WARN] reconcile: could not list recordings with no host: %v\n", err)
 		}
 		return 0
+	}
+	// The RPC has no ORDER BY and PostgREST truncates it at 1000 rows. Once the
+	// fleet holds more zero-link recordings than that, every sweep sees the same
+	// arbitrary first page and the NEWEST stranded recordings are never reached
+	// (2026-12-18: 1000 old rows returned while 500+ recent recordings with a
+	// complete fan-out in the journal stayed invisible on the site for 17 h).
+	// When the page comes back saturated, prepend the recent window so the
+	// recordings that were just recorded and published are repaired first.
+	if len(missing) >= database.NoHostsPageCap {
+		recent, rerr := client.RecentRecordingsWithoutUploadLinks(
+			time.Now().Add(-reconcileRecentWindow), reconcileRecentLimit)
+		if rerr != nil {
+			fmt.Printf("[WARN] reconcile: recent zero-link scan failed: %v\n", rerr)
+		} else if len(recent) > 0 {
+			missing = mergeNewestFirst(recent, missing)
+			fmt.Printf("[info] reconcile: %d recent recording(s) added to the sweep (zero-link page was full)\n", len(recent))
+		}
 	}
 	sort.Strings(missing) // deterministic batching keeps the request count stable
 	if len(missing) == 0 {

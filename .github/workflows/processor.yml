@@ -112,6 +112,22 @@ jobs:
           path: .gocache
           key: go-build-${{ runner.os }}-${{ hashFiles('go.sum', '**/*.go') }}
 
+      # ── master cache (survives sessions) ─────────────────────────────────
+      # D:/videos is an ephemeral runner disk, so a retry after a session
+      # boundary used to re-download a multi-GB master from Uploadg — and
+      # Uploadg enforces a DAILY API download limit that the fleet exhausts
+      # every day (429 pat_download_limit_exceeded, 2026-12-18 08:12Z). Keeping
+      # the verified masters (and their .part resumes) across sessions removes
+      # that repeat cost. Rolling key: cache entries are immutable, so each run
+      # writes a new entry and restore-keys picks the newest.
+      - name: 'Cache · master archive'
+        uses: actions/cache/restore@v4
+        with:
+          path: D:/videos/cache
+          key: processor-masters-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            processor-masters-${{ runner.os }}-
+
       # ── run ──────────────────────────────────────────────────────────────
       - name: 'Run · processing node'
         shell: pwsh
@@ -140,7 +156,9 @@ jobs:
           PROCESSOR_WORKERS: '5'
           PROCESSOR_JOB_TIMEOUT_MINUTES: '60'
           PROCESSOR_MIN_FREE_GB: '20'
-          PROCESSOR_CACHE_GB: '15'
+          # Must stay under the 10 GB GitHub cache entry limit, since the
+          # master cache is now persisted between sessions (see the cache step).
+          PROCESSOR_CACHE_GB: '8'
           PROCESSOR_RECOVER_MINUTES: '60'
           PROCESSOR_BACKLOG_ALERT: '25'
           # Operator alert sink for processor-level incidents (Uploadg daily
@@ -170,6 +188,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./.github/scripts/processor/schedule-next.ps1
+
+      # Persist the masters this session downloaded for the next one. Never
+      # fatal: a cache that cannot be saved must not fail a working session.
+      - name: 'Cache · save master archive'
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: D:/videos/cache
+          key: processor-masters-${{ runner.os }}-${{ github.run_id }}
 
       # ── summary ──────────────────────────────────────────────────────────
       - name: 'Summary · session report'

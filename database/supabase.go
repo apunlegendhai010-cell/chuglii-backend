@@ -2079,6 +2079,82 @@ func (c *Client) RecordingsWithoutUploadLinks() ([]string, error) {
 	return names, nil
 }
 
+// NoHostsPageCap is PostgREST's default max-rows: a set-returning function
+// response is silently truncated at this many rows.
+const NoHostsPageCap = 1000
+
+// recentMissingLinkBatch caps how many recording ids go into one PostgREST
+// `recording_id=in.(...)` filter (URL budget, same reason as releaseBatchSize).
+const recentMissingLinkBatch = 80
+
+// RecentRecordingsWithoutUploadLinks lists the recordings created since `since`
+// that still have ZERO upload_links, newest first.
+//
+// Why this exists next to RecodingsWithoutUploadLinks:
+// recordings_without_upload_links() has no ORDER BY and PostgREST truncates its
+// response at NoHostsPageCap rows, so once the fleet has more than 1000
+// zero-link recordings (2026-12-18: 1000 returned, all of them old, while 500+
+// newer ones sat unlinked) every sweep receives the SAME arbitrary first page
+// and the newest stranded recordings are never repaired — exactly the state
+// that left the site without new playback links for 17 h. This query is driven
+// by created_at desc instead, and bounded, so the recordings users can see are
+// always in the sweep.
+func (c *Client) RecentRecordingsWithoutUploadLinks(since time.Time, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = NoHostsPageCap
+	}
+	var recs []struct {
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	path := fmt.Sprintf("/recordings?select=id,filename&created_at=gte.%s&order=created_at.desc&limit=%d",
+		url.QueryEscape(since.UTC().Format(time.RFC3339)), limit)
+	if err := c.get(path, &recs); err != nil {
+		return nil, fmt.Errorf("recent recordings: %w", err)
+	}
+	if len(recs) == 0 {
+		return nil, nil
+	}
+
+	withLinks := make(map[string]bool, len(recs))
+	for start := 0; start < len(recs); start += recentMissingLinkBatch {
+		end := start + recentMissingLinkBatch
+		if end > len(recs) {
+			end = len(recs)
+		}
+		ids := make([]string, 0, end-start)
+		for _, r := range recs[start:end] {
+			if r.ID != "" {
+				ids = append(ids, r.ID)
+			}
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		var rows []struct {
+			RecordingID string `json:"recording_id"`
+		}
+		q := "/upload_links?select=recording_id&recording_id=in.(" + joinEscaped(ids) + ")"
+		if err := c.get(q, &rows); err != nil {
+			return nil, fmt.Errorf("recent upload links: %w", err)
+		}
+		for _, r := range rows {
+			withLinks[r.RecordingID] = true
+		}
+	}
+
+	missing := make([]string, 0, len(recs))
+	for _, r := range recs {
+		if r.Filename == "" || r.ID == "" {
+			continue
+		}
+		if !withLinks[r.ID] {
+			missing = append(missing, r.Filename)
+		}
+	}
+	return missing, nil
+}
+
 // NoHostsFuncMissing reports whether err means the
 // recordings_without_upload_links() SQL function is not available — either the
 // migration has not been applied or PostgREST has not reloaded its schema cache

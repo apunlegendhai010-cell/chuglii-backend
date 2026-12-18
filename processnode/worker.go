@@ -361,6 +361,26 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		username = job.Username
 	}
 
+	// ── 2b. Fast path: the fan-out already landed in an earlier attempt ──
+	// A retry used to re-download the whole master only to rediscover that every
+	// playback host already holds a link (the journal records each success).
+	// With the Uploadg daily DOWNLOAD quota in play those pointless re-downloads
+	// are what starved the queue on 2026-12-18: 500+ recordings sat unpublished
+	// while their links were already journaled, and each retry spent gigabytes
+	// of the quota to learn nothing. If the journal already covers the fan-out,
+	// publish from it — no download, no ffmpeg, no uploads.
+	if jLinks, jEmbed, ok := journalFanout(job.FileHash); ok {
+		dur := rec.Duration
+		fileSize := rec.Filesize
+		logf("processing: %s fan-out already complete in the journal (%d hosts) — publishing without re-downloading the master", filename, len(jLinks))
+		if err := persistRecording(username, filename, rec, fileSize, dur, jEmbed, jLinks,
+			channel.ThumbnailResult{}); err != nil {
+			return err
+		}
+		logf("processing: %s published from journal (%d hosts, no master download)", filename, len(jLinks))
+		return nil
+	}
+
 	// ── 3. download the master copy (cached/resumable) ──────────────────
 	fileHash := job.FileHash
 	cachePath := cacheFilePath(cfg, job)
@@ -457,8 +477,16 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	uploadDur := time.Since(uploadStart)
 	tout := <-thumbCh
 	th := tout.th
+	// A thumbnail/sprite/preview miss is COSMETIC: the expensive part (the
+	// playback fan-out) has already succeeded and written its journal rows, and
+	// the presentation assets are backfilled later by the fleet thumbnail
+	// warmer / channel/asset_late.go. Returning an error here threw away every
+	// finished upload and made the next attempt re-download the whole master —
+	// exactly the failure class that stalled the fleet on 2026-12-18 (55 of 55
+	// job failures were "thumbnail generation failed", 0 completions in 5.5 h,
+	// all of them AFTER uploading to all 10 playback hosts).
 	if th.ThumbURL == "" {
-		return fmt.Errorf("thumbnail generation failed for %s", filename)
+		warnf("processing: no thumbnail for %s — saving the %s links anyway (assets backfill later)", filename, "playback")
 	}
 	if uploadErr != nil {
 		return uploadErr
@@ -469,16 +497,8 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	if timestamp == "" {
 		timestamp = time.Now().UTC().Format("2006-01-02T15:04:05Z")
 	}
-	if err := server.SaveRecordingWithLinksWithMirrors(
-		username, filename, timestamp,
-		rec.RoomTitle, rec.Tags, rec.Viewers,
-		rec.Resolution, rec.Framerate, fileSize, dur,
-		rec.Gender, rec.EndReason,
-		embedURL, th.ThumbURL, th.SpriteURL, th.PreviewURL,
-		th.ThumbMirrors, th.SpriteMirrors, th.PreviewMirrors,
-		links2,
-	); err != nil {
-		return fmt.Errorf("save recording metadata: %w", err)
+	if err := persistRecording(username, filename, rec, fileSize, dur, embedURL, links2, th); err != nil {
+		return err
 	}
 
 	// ── 8. metrics + cache retention ────────────────────────────────────
@@ -836,6 +856,86 @@ func uploadToPlaybackHosts(filename, filePath, fileHash string, fileSize int64, 
 		}
 	}
 	return links, embedURL, nil
+}
+
+// fanoutPublishMinHosts is how many playback-host links the journal must hold
+// before a retry publishes the recording straight from it instead of pulling the
+// master back down. A full fan-out is 8-10 hosts; 6 tolerates a couple of hosts
+// that were skipped (daily limit, retired host) without publishing a stub whose
+// player has almost no sources.
+const fanoutPublishMinHosts = 6
+
+// journalFanout returns the playback links an earlier attempt already earned for
+// this file hash (journal success rows, master-archive hosts excluded), plus a
+// ready embed URL. ok is false when the journal does not cover the fan-out yet,
+// in which case the caller must do the full download → process → upload path.
+func journalFanout(fileHash string) (links map[string]string, embedURL string, ok bool) {
+	if fileHash == "" {
+		return nil, "", false
+	}
+	entries, err := server.LoadJournalByHash(fileHash)
+	if err != nil || len(entries) == 0 {
+		return nil, "", false
+	}
+	links = playbackLinksFromJournal(entries)
+	if len(links) < fanoutPublishMinHosts {
+		return nil, "", false
+	}
+	// Deterministic pick so two attempts of the same recording agree on the embed.
+	hosts := make([]string, 0, len(links))
+	for h := range links {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	for _, h := range hosts {
+		if e := channel.EmbedURLForLink(h, links[h]); e != "" {
+			embedURL = e
+			break
+		}
+	}
+	return links, embedURL, true
+}
+
+// playbackLinksFromJournal keeps the successful, non-master (i.e. site-facing
+// playback) journal links per host. Master-archive hosts are excluded for the
+// same reason the reconcile sweep excludes them: their URLs are download pages,
+// not players, and must never reach the site's server switcher.
+func playbackLinksFromJournal(entries []database.UploadJournal) map[string]string {
+	links := map[string]string{}
+	for _, e := range entries {
+		if e.Status != "success" || e.Link == "" || uploader.IsMasterHost(e.Host) {
+			continue
+		}
+		if _, exists := links[e.Host]; !exists {
+			links[e.Host] = e.Link
+		}
+	}
+	return links
+}
+
+// persistRecording writes the recording row + its links (+ thumbnails when the
+// job produced any). Empty strings/maps are omitted by the database layer, so a
+// job that ran without thumbnails never wipes assets an earlier attempt saved.
+func persistRecording(username, filename string, rec *database.Recording, fileSize int64, dur float64, embedURL string, links map[string]string, th channel.ThumbnailResult) error {
+	timestamp := rec.Timestamp
+	if timestamp == "" {
+		timestamp = time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if fileSize <= 0 {
+		fileSize = rec.Filesize
+	}
+	if err := server.SaveRecordingWithLinksWithMirrors(
+		username, filename, timestamp,
+		rec.RoomTitle, rec.Tags, rec.Viewers,
+		rec.Resolution, rec.Framerate, fileSize, dur,
+		rec.Gender, rec.EndReason,
+		embedURL, th.ThumbURL, th.SpriteURL, th.PreviewURL,
+		th.ThumbMirrors, th.SpriteMirrors, th.PreviewMirrors,
+		links,
+	); err != nil {
+		return fmt.Errorf("save recording metadata: %w", err)
+	}
+	return nil
 }
 
 func ensureMP4Name(name string) string {

@@ -477,6 +477,40 @@ func (s *imageUploadSession) Wait() {
 	<-s.done
 }
 
+// Failures renders one "host: reason" entry per host that did not deliver a
+// URL. Used by the thumbnail pipeline so an "all hosts rejected or saturated"
+// line names the actual reasons instead of hiding them (2026-12-18: a dead
+// Catbox userhash plus Pixhost 500s looked like a single opaque wall while
+// every job that hit it was failed).
+func (s *imageUploadSession) Failures() string {
+	results := s.snapshot()
+	parts := make([]string, 0, len(results))
+	for _, r := range results {
+		if r.Err == nil && r.URL != "" {
+			continue
+		}
+		reason := "no url"
+		if r.Err != nil {
+			reason = r.Err.Error()
+		}
+		parts = append(parts, r.Host+": "+reason)
+	}
+	if len(parts) == 0 {
+		return "no host produced a url"
+	}
+	return strings.Join(parts, "; ")
+}
+
+// HasFailures reports whether every attempted host failed.
+func (s *imageUploadSession) HasFailures() bool {
+	for _, r := range s.snapshot() {
+		if r.Err == nil && r.URL != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // snapshot returns one result per host (successes AND failures), valid once
 // Wait has returned.
 func (s *imageUploadSession) snapshot() []ImageUploadResult {

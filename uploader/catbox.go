@@ -131,6 +131,14 @@ func (u *CatboxUploader) Upload(filePath string) (string, error) {
 
 	if lastErr != nil && strings.Contains(lastErr.Error(), "Invalid uploader") {
 		catboxMarkRejected()
+		// Publish the rejection to the fleet as well. Catbox's 412 is not
+		// per-node: the service rejects the uploader (userhash / egress IP
+		// class) globally, so without a published backoff all 18 nodes
+		// rediscover it once per session and every thumbnail asset pays the
+		// request before falling through to Pixhost.
+		if !isFleetHostBackedOff("Catbox") {
+			disableHostFor("Catbox", 60*time.Minute, "HTTP 412 Invalid uploader")
+		}
 	}
 	return "", fmt.Errorf("catbox: all 3 attempts failed, last: %w", lastErr)
 }

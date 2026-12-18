@@ -531,7 +531,7 @@ func generateThumbnailForFile(videoPath string, info, warn, errFn func(string, .
 			thumbDone <- primaryURL
 			return
 		}
-		errFn("thumb: upload failed for %s — all hosts rejected or saturated", baseName)
+		errFn("thumb: upload failed for %s — all hosts rejected or saturated (%s)", baseName, sess.Failures())
 		thumbDone <- ""
 	}()
 
@@ -766,7 +766,7 @@ func generateThumbnailForFile(videoPath string, info, warn, errFn func(string, .
 			spriteDone <- primaryURL
 			return
 		}
-		errFn("sprite: upload failed for %s — all hosts rejected or saturated", baseName)
+		errFn("sprite: upload failed for %s — all hosts rejected or saturated (%s)", baseName, sess.Failures())
 		spriteDone <- ""
 	}()
 
@@ -1073,7 +1073,7 @@ func generateThumbnailForFile(videoPath string, info, warn, errFn func(string, .
 			previewDone <- primaryURL
 			return
 		}
-		errFn("preview: all hosts failed or saturated for %s (cosmetic — thumbnail+sprite still saved)", baseName)
+		errFn("preview: all hosts failed or saturated for %s (%s) (cosmetic — thumbnail+sprite still saved)", baseName, sess.Failures())
 		previewDone <- ""
 	}()
 

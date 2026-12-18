@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,6 +28,35 @@ type pixhostResponse struct {
 	ShowURL string `json:"show_url"`
 	ThURL   string `json:"th_url"`
 	ImgURL  string `json:"img_url"` // Direct image URL (may be empty for NSFW)
+}
+
+// Pixhost answers HTTP 500 in bursts (observed live 2026-12-18: 167 of 255
+// thumbnail/sprite/preview uploads in one 5.5 h session). Each failed asset then
+// paid three retries against a host that was already erroring, which is why a
+// thumbnail round could burn tens of seconds per recording. After a short streak
+// the host is fleet-wide disabled for a few minutes so the remaining assets of
+// the wave skip it instead of re-paying the same failure.
+var (
+	pixhostErrMu       sync.Mutex
+	pixhostErrStreak   int
+	pixhostDisableFor  = 5 * time.Minute
+	pixhostErrorStreak = 3
+)
+
+func notePixhostServerError() {
+	pixhostErrMu.Lock()
+	pixhostErrStreak++
+	streak := pixhostErrStreak
+	pixhostErrMu.Unlock()
+	if streak == pixhostErrorStreak {
+		disableHostFor("Pixhost", pixhostDisableFor, "repeated HTTP 500s")
+	}
+}
+
+func resetPixhostServerErrors() {
+	pixhostErrMu.Lock()
+	pixhostErrStreak = 0
+	pixhostErrMu.Unlock()
 }
 
 // NewThumbnailUploader creates a new Pixhost.to thumbnail uploader.
@@ -167,8 +197,12 @@ func (t *ThumbnailUploader) Upload(thumbnailPath string) (string, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 500 {
+			notePixhostServerError()
+		}
 		return "", fmt.Errorf("Pixhost returned status %d: %s", resp.StatusCode, string(body))
 	}
+	resetPixhostServerErrors()
 
 	var result pixhostResponse
 	if err := json.Unmarshal(body, &result); err != nil {

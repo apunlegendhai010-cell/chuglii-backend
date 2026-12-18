@@ -94,3 +94,39 @@ func TestPruneCacheSkipsActiveFiles(t *testing.T) {
 		t.Fatalf("idle cache file should have been pruned, stat err=%v", err)
 	}
 }
+
+// TestPlaybackLinksFromJournalExcludesMastersAndFailures guards the
+// publish-from-journal fast path: only successful, non-master (site-facing)
+// links may be republished, otherwise the uploader's archive hosts would leak
+// into the site player.
+func TestPlaybackLinksFromJournalExcludesMastersAndFailures(t *testing.T) {
+	entries := []database.UploadJournal{
+		{Host: "Vidara", Status: "success", Link: "https://vidara.so/e/a"},
+		{Host: "GoFile", Status: "success", Link: "https://gofile.io/d/b"},
+		{Host: "Uploadg", Status: "success", Link: "https://uploadg.com/drive/s/c"},
+		{Host: "Origrid", Status: "success", Link: "https://origrid.com/d"},
+		{Host: "Uqload", Status: "failed", Link: ""},
+		{Host: "Vidara", Status: "success", Link: "https://vidara.so/e/dup"},
+	}
+	got := playbackLinksFromJournal(entries)
+	if len(got) != 2 {
+		t.Fatalf("want 2 playback links, got %d (%v)", len(got), got)
+	}
+	if _, ok := got["Uploadg"]; ok {
+		t.Error("master-archive host Uploadg must never become a playback link")
+	}
+	if _, ok := got["Origrid"]; ok {
+		t.Error("legacy master host Origrid must never become a playback link")
+	}
+	if got["Vidara"] != "https://vidara.so/e/a" {
+		t.Errorf("first link per host must win, got %q", got["Vidara"])
+	}
+}
+
+// TestFanoutPublishMinHostsIsReachable pins the threshold below a realistic
+// full fan-out so the fast path can actually trigger.
+func TestFanoutPublishMinHostsIsReachable(t *testing.T) {
+	if fanoutPublishMinHosts < 4 || fanoutPublishMinHosts > 8 {
+		t.Fatalf("fanoutPublishMinHosts = %d, want between 4 and 8", fanoutPublishMinHosts)
+	}
+}
