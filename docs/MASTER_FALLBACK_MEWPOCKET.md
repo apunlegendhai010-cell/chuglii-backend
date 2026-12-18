@@ -356,3 +356,51 @@ uploader reports itself unavailable and the fleet behaves exactly as before.
 state to `app_settings` so recorders can decide to dual-upload only during an
 outage, the archive reaper (`MEWPOCKET_RETENTION_H`) that deletes each copy once
 the fan-out has landed, and the `mewpocket` section in `scripts/fleet-sweep.mjs`.
+
+---
+
+## 11. LIVE as of 2026-12-18 18:50Z
+
+Credentials are configured fleet-wide (`MEWPOCKET_USERHASH`, `MEWPOCKET_TOKEN`
+set as repo secrets on node-1..6; base URL defaults to the live instance).
+
+**Albums** (both created on the host and wired into the uploader):
+
+| album | short | URL | holds |
+|---|---|---|---|
+| chuglii masters | `wtle11` | https://mew-pocket.de5.net/a/wtle11 | recording masters (video) |
+| chuglii thumbs | `hn57i2` | https://mew-pocket.de5.net/a/hn57i2 | thumbnails / sprites / previews |
+
+Every upload is grouped automatically by extension after it succeeds
+(`reqtype=addtoalbum`, best-effort — a grouping failure never fails an upload).
+
+### What the live run proved
+
+* **Small path** (≤ `maxFileSize`, 20 MB): Catbox-protocol upload → image album.
+* **Large path** (> 20 MB): presigned multipart into the HF-backed bucket →
+  video album. 24 MB master uploaded and complete → `{"status":"ready",...}`.
+* **Range**: `206` + `Content-Range: bytes 0-99/25165824`, `Accept-Ranges: bytes`.
+* **Albums**: `addtoalbum` keyed on the name **with extension**
+  (`files=p0mel4.jpg` works; `files=p0mel4` → "Added 0 file(s)").
+* `MEWPOCKET_MAX_FILE=2gb` (matches the instance's `HF_MAX_OBJECT_SIZE`): a
+  3.0 GiB file is skipped for this host, a 1.2 GiB file is accepted.
+
+### Deployment state
+
+* node-6 (processor) is running the new code now.
+* Recorders rotate onto it when their current sessions end (~2.5 h from 18:45Z;
+  a queued dispatch is deliberately cancelled by the session arbiter, the
+  self-chain/watchman starts the new HEAD at session end). From that point new
+  recordings ≤ 2 GiB carry a MewPocket master, so the processor can publish them
+  even while Uploadg's download quota is exhausted.
+
+### Two limits that still need the operator
+
+1. **Uploadg download quota** — re-probed 18:45Z, still
+   `429 pat_download_limit_exceeded`. The 609 already-queued recordings have an
+   **Uploadg-only** master (no MewPocket copy), so they stay blocked until that
+   quota resets; MewPocket covers everything recorded after the rotation.
+2. **Per-file ceiling** — the instance runs `HF_MAX_OBJECT_SIZE=2gb`, so 46 % of
+   masters (> 2 GiB) are skipped for this tier. Raising it to `8gb` on the hub
+   plus `MEWPOCKET_MAX_FILE=8gb` in the repo secrets covers 100 % of observed
+   masters (max 4.43 GiB) and removes Uploadg as a hard dependency.
