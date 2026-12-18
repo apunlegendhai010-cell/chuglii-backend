@@ -92,49 +92,73 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 	var results []uploader.UploadResult
 	var mu2 sync.Mutex
 
-	err := DoWithRetry("master-upload-"+p.FileHash, func() error {
-		var attempt []uploader.UploadResult
-		mu2.Lock()
-		pending := make([]string, 0, len(hostsToUpload))
-		for _, h := range hostsToUpload {
-			if !done[h] {
-				pending = append(pending, h)
-			}
-		}
-		mu2.Unlock()
-		if len(pending) == 0 {
-			return nil
-		}
-		attempt = mu.UploadTo(filePath, pending)
+	// One copy only: waves are tried in order and the first wave that archives
+	// the file ends the stage. While Uploadg's DOWNLOAD quota is exhausted the
+	// waves are swapped so the copy lands where node-6 can actually read it
+	// (uploads to Uploadg keep working during that outage, which is how 17 h of
+	// unreadable masters piled up on 2026-12-18).
+	uploadgBlocked := server.UploadgDownloadQuotaArmed()
+	if uploadgBlocked {
+		ch.Info("master: %s — Uploadg download quota outage is live, archiving to MewPocket instead", filename)
+	}
+	waves := mu.ArchiveWaves(fileSize, uploadgBlocked)
+	if len(waves) == 0 {
+		return fmt.Errorf("no master archive host can take %s (%d bytes)", filename, fileSize)
+	}
 
-		// Journal every result immediately (success and failure) — the
-		// processing node reads the successful master links from the journal.
-		for _, r := range attempt {
-			status := "success"
-			errMsg := ""
-			if r.Error != nil {
-				status = "failed"
-				errMsg = r.Error.Error()
-			}
-			if p.FileHash != "" {
-				if jErr := server.SaveJournalEntry(p.FileHash, filename, r.Host, status, r.DownloadLink, fileSize, errMsg); jErr != nil {
-					ch.Warn("master: journal write failed for [%s]: %v", r.Host, jErr)
+	err := DoWithRetry("master-upload-"+p.FileHash, func() error {
+		for _, wave := range waves {
+			mu2.Lock()
+			pending := make([]string, 0, len(wave))
+			for _, h := range wave {
+				if !done[h] {
+					pending = append(pending, h)
 				}
 			}
-			if r.Error != nil {
-				ch.Warn("master: [%s] %s: %v", r.Host, filename, r.Error)
-			} else {
+			mu2.Unlock()
+			if len(pending) == 0 {
+				return nil // this wave already holds the copy
+			}
+
+			attempt := mu.UploadTo(filePath, pending)
+			archived := false
+
+			// Journal every result immediately (success and failure) — the
+			// processing node reads the successful master links from the journal.
+			for _, r := range attempt {
+				status := "success"
+				errMsg := ""
+				if r.Error != nil {
+					status = "failed"
+					errMsg = r.Error.Error()
+				}
+				if p.FileHash != "" {
+					if jErr := server.SaveJournalEntry(p.FileHash, filename, r.Host, status, r.DownloadLink, fileSize, errMsg); jErr != nil {
+						ch.Warn("master: journal write failed for [%s]: %v", r.Host, jErr)
+					}
+				}
+				if r.Error != nil {
+					ch.Warn("master: [%s] %s: %v", r.Host, filename, r.Error)
+					continue
+				}
 				ch.Info("master: [%s] archived — %s", r.Host, r.DownloadLink)
 				mu2.Lock()
 				done[r.Host] = true
 				mu2.Unlock()
+				archived = true
 			}
-		}
-		mu2.Lock()
-		results = attempt
-		mu2.Unlock()
 
-		// Success = at least one archive host holds the file (new or prior).
+			mu2.Lock()
+			results = append(results, attempt...)
+			mu2.Unlock()
+
+			if archived {
+				// Exactly one archive copy per recording — stop here.
+				return nil
+			}
+			ch.Warn("master: %s — %v produced no copy, falling back to the next archive host", filename, pending)
+		}
+
 		mu2.Lock()
 		ok := len(done) > 0
 		mu2.Unlock()

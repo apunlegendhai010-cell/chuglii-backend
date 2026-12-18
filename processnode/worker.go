@@ -258,6 +258,12 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				cfg.Logger.Error("[%s/w%d] uploadg download quota exhausted — releasing %s with attempts preserved (claims pause until %s)",
 					cfg.NodeID, idx, job.Filename, until.Format(time.RFC3339))
 				noteUploadgQuotaAlert(cfg)
+				// Tell the recorder fleet: masters archived to Uploadg during
+				// this window are unreadable, so they must archive to MewPocket
+				// instead. One copy either way — never two.
+				if perr := server.PublishUploadgDownloadQuotaState(until, "pat_download_limit_exceeded"); perr != nil {
+					cfg.Logger.Warn("[%s] could not publish the quota state: %v", cfg.NodeID, perr)
+				}
 				if rerr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rerr != nil {
 					cfg.Logger.Warn("[%s/w%d] release job %s: %v", cfg.NodeID, idx, job.Filename, rerr)
 				}
@@ -416,6 +422,10 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		return fmt.Errorf("master file missing after download: %w", err)
 	}
 	logf("processing: %s master ready (%d bytes) in %s", filename, st0.Size(), downloadDur.Round(time.Millisecond))
+	// The download leg works again — let the recorders return to Uploadg.
+	if cerr := server.ClearUploadgDownloadQuotaState(); cerr != nil {
+		warnf("processing: could not clear the Uploadg quota state: %v", cerr)
+	}
 
 	// ── 4. ffmpeg process (faststart MP4 remux, optional CRF transcode) ──
 	procDir := filepath.Join(workDir, "processed")

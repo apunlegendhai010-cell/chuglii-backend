@@ -404,3 +404,31 @@ Every upload is grouped automatically by extension after it succeeds
    masters (> 2 GiB) are skipped for this tier. Raising it to `8gb` on the hub
    plus `MEWPOCKET_MAX_FILE=8gb` in the repo secrets covers 100 % of observed
    masters (max 4.43 GiB) and removes Uploadg as a hard dependency.
+
+---
+
+## 12. Corrected policy: ONE archive copy, ever (2026-12-18 19:20Z)
+
+MewPocket is a **fallback, not a mirror**. Uploading the same recording to both
+hosts doubled the fleet's master egress (~+0.9 TB/day) for no benefit — the
+processor only needs one readable copy.
+
+`Uploader.MastersUploader.ArchiveWaves()` now returns ordered waves and the
+pipeline stops at the first wave that archived the recording:
+
+| state | wave 1 | wave 2 (only if wave 1 archived nothing) |
+|---|---|---|
+| normal | **Uploadg** (permanent archive) | MewPocket |
+| Uploadg *download* quota exhausted | **MewPocket** | Uploadg |
+
+The swap in the second row is the whole point: during that outage Uploadg's
+*uploads* still succeed while its *downloads* are refused, so archiving there
+produces masters node-6 cannot read (the 2026-12-18 stall). `node-6` publishes
+the breaker state to `app_settings` (`archive:uploadg_download_quota`), recorders
+read it (2-minute cache, `server.UploadgDownloadQuotaArmed()`), and switch for
+the duration; the first successful master download clears it again.
+
+Verified: `go build ./...`, `go vet`, full `go test ./uploader/ ./processnode/
+./server/ ./channel/` — including `TestArchiveWavesKeepExactlyOneCopy` (normal,
+outage-swapped, and above-tier-cap cases) and
+`TestUploadgDownloadQuotaStateRoundTrip` (publish → read → clear).

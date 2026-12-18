@@ -2149,3 +2149,99 @@ func RecordingUploadLinkIndex() (map[string]bool, map[string]bool, error) {
 	recordingUploadLinkIndexAt = time.Now()
 	return all, safe, nil
 }
+
+// ─── Uploadg download-quota state (fleet-shared) ────────────────────────────
+//
+// The processing node cannot read masters while Uploadg's DAILY API download
+// limit is exhausted (429 pat_download_limit_exceeded). Uploads TO Uploadg keep
+// working through that window, so a recorder that keeps archiving there produces
+// masters nothing can process — which is how 563 recordings piled up unreadable
+// on 2026-12-18.
+//
+// node-6 publishes the breaker state here; recording nodes read it and archive
+// to MewPocket instead for the duration. The key holds {"until":"<RFC3339>",
+// "reason":"…"} and is only trusted while `until` is in the future.
+const uploadgQuotaStateKey = "archive:uploadg_download_quota"
+
+// uploadgQuotaStateCache keeps recorders from querying Supabase per recording.
+var (
+	uploadgQuotaStateMu     sync.Mutex
+	uploadgQuotaStateUntil  time.Time
+	uploadgQuotaStateLoaded time.Time
+)
+
+const uploadgQuotaStateTTL = 2 * time.Minute
+
+// PublishUploadgDownloadQuotaState records an Uploadg download-quota outage so
+// the recorder fleet switches its archive target. Called by the processor when
+// the breaker arms.
+func PublishUploadgDownloadQuotaState(until time.Time, reason string) error {
+	client := GetDBClient()
+	if client == nil {
+		return fmt.Errorf("Supabase not configured")
+	}
+	if err := client.SaveSetting(uploadgQuotaStateKey, map[string]string{
+		"until":  until.UTC().Format(time.RFC3339),
+		"reason": reason,
+	}); err != nil {
+		return err
+	}
+	uploadgQuotaStateMu.Lock()
+	uploadgQuotaStateUntil = until
+	uploadgQuotaStateLoaded = time.Now()
+	uploadgQuotaStateMu.Unlock()
+	return nil
+}
+
+// ClearUploadgDownloadQuotaState marks the outage over (a master download
+// succeeded), so recorders return to Uploadg on their next recording.
+func ClearUploadgDownloadQuotaState() error {
+	client := GetDBClient()
+	if client == nil {
+		return fmt.Errorf("Supabase not configured")
+	}
+	if err := client.SaveSetting(uploadgQuotaStateKey, map[string]string{
+		"until":  time.Now().UTC().Add(-time.Minute).Format(time.RFC3339),
+		"reason": "clear",
+	}); err != nil {
+		return err
+	}
+	uploadgQuotaStateMu.Lock()
+	uploadgQuotaStateUntil = time.Time{}
+	uploadgQuotaStateLoaded = time.Now()
+	uploadgQuotaStateMu.Unlock()
+	return nil
+}
+
+// UploadgDownloadQuotaArmed reports whether the fleet-wide Uploadg download
+// quota is currently exhausted (cached for two minutes, best-effort: a database
+// hiccup means "not armed" — the normal Uploadg-first behaviour).
+func UploadgDownloadQuotaArmed() bool {
+	uploadgQuotaStateMu.Lock()
+	if !uploadgQuotaStateLoaded.IsZero() && time.Since(uploadgQuotaStateLoaded) < uploadgQuotaStateTTL {
+		until := uploadgQuotaStateUntil
+		uploadgQuotaStateMu.Unlock()
+		return until.After(time.Now())
+	}
+	uploadgQuotaStateMu.Unlock()
+
+	client := GetDBClient()
+	if client == nil {
+		return false
+	}
+	var state struct {
+		Until  string `json:"until"`
+		Reason string `json:"reason"`
+	}
+	until := time.Time{}
+	if err := client.GetSetting(uploadgQuotaStateKey, &state); err == nil && state.Until != "" {
+		if t, perr := time.Parse(time.RFC3339, state.Until); perr == nil {
+			until = t
+		}
+	}
+	uploadgQuotaStateMu.Lock()
+	uploadgQuotaStateUntil = until
+	uploadgQuotaStateLoaded = time.Now()
+	uploadgQuotaStateMu.Unlock()
+	return until.After(time.Now())
+}

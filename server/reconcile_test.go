@@ -423,10 +423,10 @@ func TestReconcileSweepsRecentWhenZeroLinkPageIsSaturated(t *testing.T) {
 	}
 
 	var (
-		mu             sync.Mutex
-		recentQueries  int
-		lookedUpNames  []string
-		posted         []database.UploadLink
+		mu            sync.Mutex
+		recentQueries int
+		lookedUpNames []string
+		posted        []database.UploadLink
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -524,5 +524,73 @@ func TestReconcileSweepsRecentWhenZeroLinkPageIsSaturated(t *testing.T) {
 	}
 	if len(posted) != 1 || posted[0].RecordingID != "rec-"+recentStranded || posted[0].Host != "Vidara" {
 		t.Errorf("posted = %+v, want one Vidara link for %s", posted, recentStranded)
+	}
+}
+
+// TestUploadgDownloadQuotaStateRoundTrip covers the fleet handshake: the
+// processor publishes the outage, recorders read it, and a cleared state reads
+// back as "not armed" so the fleet returns to Uploadg.
+func TestUploadgDownloadQuotaStateRoundTrip(t *testing.T) {
+	prevConfig, prevClient := Config, dbClient
+	uploadgQuotaStateMu.Lock()
+	prevUntil, prevLoaded := uploadgQuotaStateUntil, uploadgQuotaStateLoaded
+	uploadgQuotaStateUntil, uploadgQuotaStateLoaded = time.Time{}, time.Time{}
+	uploadgQuotaStateMu.Unlock()
+	defer func() {
+		Config, dbClient = prevConfig, prevClient
+		uploadgQuotaStateMu.Lock()
+		uploadgQuotaStateUntil, uploadgQuotaStateLoaded = prevUntil, prevLoaded
+		uploadgQuotaStateMu.Unlock()
+	}()
+
+	var stored string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case "POST":
+			var body struct {
+				Key   string          `json:"key"`
+				Value json.RawMessage `json:"value"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			stored = string(body.Value)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			if stored == "" {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"key":"archive:uploadg_download_quota","value":` + stored + `}]`))
+		}
+	}))
+	defer srv.Close()
+	Config = &entity.Config{SupabaseURL: srv.URL, SupabaseAPIKey: "test-key"}
+	dbClient = nil
+
+	if UploadgDownloadQuotaArmed() {
+		t.Fatal("a missing state must read as 'not armed'")
+	}
+
+	// Processor publishes an outage 30 minutes out.
+	if err := PublishUploadgDownloadQuotaState(time.Now().Add(30*time.Minute), "pat_download_limit_exceeded"); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	uploadgQuotaStateMu.Lock()
+	uploadgQuotaStateLoaded = time.Time{} // force a re-read from the "database"
+	uploadgQuotaStateMu.Unlock()
+	if !UploadgDownloadQuotaArmed() {
+		t.Fatal("recorders must see the outage so they archive to MewPocket")
+	}
+
+	// A successful master download clears it.
+	if err := ClearUploadgDownloadQuotaState(); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	uploadgQuotaStateMu.Lock()
+	uploadgQuotaStateLoaded = time.Time{}
+	uploadgQuotaStateMu.Unlock()
+	if UploadgDownloadQuotaArmed() {
+		t.Fatal("a cleared state must read as 'not armed'")
 	}
 }

@@ -218,3 +218,57 @@ func (m *MastersUploader) UploadTo(filePath string, hosts []string) []UploadResu
 	wg.Wait()
 	return results
 }
+
+// ─── single-copy archive plan ───────────────────────────────────────────────
+//
+// POLICY (user decision 2026-12-18): never store two archive copies of the same
+// recording. Uploadg stays the permanent archive; MewPocket captures the
+// recording ONLY when Uploadg cannot take it:
+//
+//	wave 1: Uploadg (or MewPocket while Uploadg's DOWNLOAD quota is exhausted)
+//	wave 2: the other host, only if wave 1 archived nothing
+//
+// Uploadg's daily API download limit is the reason for the swap: uploads to
+// Uploadg keep working while downloads are refused, so a recorder that keeps
+// writing there produces masters node-6 cannot read (that is exactly the 17 h
+// outage of 2026-12-18). While that outage is live the recorder writes to
+// MewPocket instead — still exactly one copy, just on the host the processor can
+// actually read.
+
+// ArchiveWaves returns the ordered groups of archive hosts to try for a file of
+// the given size. Callers upload wave by wave and stop at the first wave that
+// archived the file, which keeps exactly one copy.
+func (m *MastersUploader) ArchiveWaves(size int64, uploadgBlocked bool) [][]string {
+	m.AvailableMasters()
+	avail := masterHostsForSize(m, size)
+	if len(avail) == 0 {
+		return nil
+	}
+	has := func(host string) bool {
+		for _, h := range avail {
+			if h == host {
+				return true
+			}
+		}
+		return false
+	}
+
+	primary, fallback := "Uploadg", "MewPocket"
+	if uploadgBlocked {
+		primary, fallback = "MewPocket", "Uploadg"
+	}
+	var waves [][]string
+	if has(primary) {
+		waves = append(waves, []string{primary})
+	}
+	if has(fallback) {
+		waves = append(waves, []string{fallback})
+	}
+	// Any other configured archive host (FreeDL historically) is a last resort.
+	for _, h := range avail {
+		if h != primary && h != fallback {
+			waves = append(waves, []string{h})
+		}
+	}
+	return waves
+}

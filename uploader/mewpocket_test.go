@@ -484,3 +484,40 @@ func TestMewPocketNameFromURL(t *testing.T) {
 		}
 	}
 }
+
+// TestArchiveWavesKeepExactlyOneCopy pins the operator's rule: Uploadg is the
+// archive, MewPocket is only its fallback — never a second copy.
+func TestArchiveWavesKeepExactlyOneCopy(t *testing.T) {
+	clearTimedDisablesForTest()
+	t.Setenv("MEWPOCKET_BASE_URL", "https://mew-pocket.example")
+	t.Setenv("MEWPOCKET_USERHASH", "uh")
+	t.Setenv("MEWPOCKET_MAX_FILE", "8gb")
+	t.Setenv("UPLOADG_TOKEN", "tok")
+
+	m := NewMastersUploader()
+
+	// Normal: Uploadg first, MewPocket only if Uploadg produced nothing.
+	waves := m.ArchiveWaves(1<<30, false)
+	if len(waves) != 2 || len(waves[0]) != 1 || waves[0][0] != "Uploadg" {
+		t.Fatalf("normal waves = %v, want [[Uploadg] [MewPocket]]", waves)
+	}
+	if waves[1][0] != "MewPocket" {
+		t.Fatalf("normal fallback = %v, want MewPocket", waves[1])
+	}
+
+	// Uploadg download-quota outage: swap, so the ONE copy lands where the
+	// processor can read it.
+	waves = m.ArchiveWaves(1<<30, true)
+	if len(waves) != 2 || waves[0][0] != "MewPocket" || waves[1][0] != "Uploadg" {
+		t.Fatalf("outage waves = %v, want [[MewPocket] [Uploadg]]", waves)
+	}
+
+	// Above the MewPocket tier ceiling only Uploadg remains — and the file is
+	// not offered to a host that would reject it.
+	t.Setenv("MEWPOCKET_MAX_FILE", "1gb")
+	m2 := NewMastersUploader()
+	waves = m2.ArchiveWaves(4<<30, false)
+	if len(waves) != 1 || waves[0][0] != "Uploadg" {
+		t.Fatalf("4 GiB waves = %v, want [[Uploadg]]", waves)
+	}
+}
