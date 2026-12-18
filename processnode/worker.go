@@ -237,7 +237,10 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				if rErr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rErr != nil {
 					cfg.Logger.Warn("[%s/w%d] release uploadg-blocked %s: %v", cfg.NodeID, idx, job.Filename, rErr)
 				}
-				if !sleepCtx(ctx, cfg.PollInterval) {
+				// Park briefly: the newest row is still the blocked one, so a
+				// tight loop would only hammer the queue. 30 s is short enough
+				// that a fresh recording is picked up almost immediately.
+				if !sleepCtx(ctx, 30*time.Second) {
 					return
 				}
 				continue
