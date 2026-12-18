@@ -92,3 +92,20 @@ func noteUploadgQuotaAlert(cfg *Config) {
 		"jobs released without attempt burn; auto-resumes via probe when the provider resets "+
 		"(recorder uploads unaffected)")
 }
+
+// mastersAllOnUploadg reports whether every master-archive link for a recording
+// is on Uploadg. While the Uploadg daily download quota is exhausted those
+// recordings cannot be processed, so the worker parks them instead of spending a
+// download attempt, while recordings archived on a healthy tier (MewPocket) keep
+// flowing through.
+func mastersAllOnUploadg(masters map[string]string) bool {
+	if len(masters) == 0 {
+		return false
+	}
+	for _, l := range masters {
+		if !strings.Contains(l, "uploadg.") {
+			return false
+		}
+	}
+	return true
+}

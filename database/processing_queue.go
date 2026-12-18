@@ -72,7 +72,12 @@ func (c *Client) EnqueueProcessingJob(job *ProcessingJob) error {
 //
 // First re-queues jobs whose claim went stale (processor session died) and
 // failed jobs that still have retry budget after a short backoff.
-func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBackoff time.Duration) (*ProcessingJob, error) {
+// newestFirst flips the pick order to created_at.desc. The processor uses it
+// while a master-host outage is armed: the recordings that just landed are the
+// ones whose archive is on a healthy host, and the older backlog cannot be
+// processed until that host recovers anyway — FIFO would park the queue behind
+// hundreds of unprocessable rows.
+func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBackoff time.Duration, newestFirst bool) (*ProcessingJob, error) {
 	now := time.Now().UTC()
 
 	// Stale claims → pending.
@@ -87,9 +92,13 @@ func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBac
 			map[string]interface{}{"status": "pending", "updated_at": now.Format(time.RFC3339)})
 	}
 
+	order := "created_at.asc"
+	if newestFirst {
+		order = "created_at.desc"
+	}
 	for attempt := 0; attempt < 5; attempt++ {
 		var jobs []ProcessingJob
-		if err := c.get("/processing_queue?status=eq.pending&order=created_at.asc&limit=1", &jobs); err != nil {
+		if err := c.get("/processing_queue?status=eq.pending&order="+order+"&limit=1", &jobs); err != nil {
 			return nil, fmt.Errorf("claim processing job: %w", err)
 		}
 		if len(jobs) == 0 {

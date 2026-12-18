@@ -76,3 +76,20 @@ func TestNoteUploadgQuotaAlertThrottles(t *testing.T) {
 		t.Fatalf("throttled alert re-armed timestamp: %v -> %v", stored, stored2)
 	}
 }
+
+// TestMastersAllOnUploadg pins the parked-vs-flowing decision: only recordings
+// whose every master sits on the quota-blocked host may be skipped.
+func TestMastersAllOnUploadg(t *testing.T) {
+	if !mastersAllOnUploadg(map[string]string{"Uploadg": "https://uploadg.com/drive/s/abc"}) {
+		t.Fatal("a single Uploadg master must be parked during the outage")
+	}
+	if mastersAllOnUploadg(map[string]string{
+		"Uploadg":   "https://uploadg.com/drive/s/abc",
+		"MewPocket": "https://mew-pocket.de5.net/files/abc.mp4",
+	}) {
+		t.Fatal("a MewPocket master must keep the job flowing")
+	}
+	if mastersAllOnUploadg(nil) {
+		t.Fatal("no masters is not 'all on uploadg'")
+	}
+}

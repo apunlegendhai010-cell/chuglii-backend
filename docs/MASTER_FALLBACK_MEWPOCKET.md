@@ -491,3 +491,22 @@ errors — a failed promote never fails the job.
 
 Escape hatches: `MEWPOCKET_DELETE_AFTER_FANOUT=0` (keep transfer copies),
 `MEWPOCKET_KEEP_SOLE_MASTER=1` (never promote, just keep the sole master).
+
+### 13b. Quota breaker must not park the work that CAN run (2026-12-18 21:2xZ)
+
+The breaker originally paused **all** claims while the Uploadg download quota was
+exhausted. With MewPocket masters in play that is self-defeating: the fresh
+recordings — the ones with a healthy archive — were frozen behind a backlog of
+Uploadg-only rows, and claims were FIFO (oldest first), so the queue never even
+looked at them.
+
+Now, while the outage is armed:
+
+* claims continue, ordered `created_at.desc` (newest first — the fresh recordings
+  are the processable ones);
+* a claimed job whose **every** master sits on the blocked host is released
+  immediately with its retry budget untouched and the next row is examined, so
+  nothing burns an attempt and no download is attempted against a quota-dead API;
+* no global sleep: the loop only idles on an empty queue.
+
+`mastersAllOnUploadg()` is the single decision point (`processnode/quota.go`).

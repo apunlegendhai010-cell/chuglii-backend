@@ -200,20 +200,21 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				continue
 			}
 		}
-		// Uploadg daily download-quota breaker: while the outage is active,
-		// claiming (and failing) jobs would only burn attempts and hammer the
-		// rate-limited API. Sleep until the cooldown lapses — the first claim
-		// after that acts as the probe, and a still-exhausted quota re-arms
-		// the outage for another cooldown.
+		// Uploadg daily download-quota breaker. Old behaviour paused ALL claims
+		// while the outage was armed, which also froze the recordings archived on
+		// a healthy host (MewPocket) — the queue then looked dead even though
+		// work was available. Instead: keep claiming, newest first (the fresh
+		// recordings are the ones with a usable master), and skip a job whose
+		// masters are all on the blocked host without touching its retry budget.
+		quotaOutage := false
 		if until, active := uploadgQuotaOutageActive(); active {
-			cfg.Logger.Warn("[%s/w%d] uploadg download quota outage — pausing claims until %s",
-				cfg.NodeID, idx, until.Format(time.RFC3339))
-			if !sleepCtx(ctx, 30*time.Second) {
-				return
+			quotaOutage = true
+			if idx == 0 {
+				cfg.Logger.Warn("[%s/w%d] uploadg download quota outage until %s — claiming newest-first and skipping uploadg-only masters",
+					cfg.NodeID, idx, until.Format(time.RFC3339))
 			}
-			continue
 		}
-		job, err := client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff)
+		job, err := client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff, quotaOutage)
 		if err != nil {
 			cfg.Logger.Warn("[%s/w%d] claim job: %v", cfg.NodeID, idx, err)
 			if !sleepCtx(ctx, cfg.PollInterval) {
@@ -226,6 +227,21 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				return
 			}
 			continue
+		}
+
+		// A job whose only master is on the quota-blocked host cannot progress:
+		// hand it straight back (retry budget untouched) and look at the next row
+		// instead of burning a download attempt on it.
+		if quotaOutage {
+			if masters, mErr := client.GetMasterJournalLinks(job.Filename); mErr == nil && len(masters) > 0 && mastersAllOnUploadg(masters) {
+				if rErr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rErr != nil {
+					cfg.Logger.Warn("[%s/w%d] release uploadg-blocked %s: %v", cfg.NodeID, idx, job.Filename, rErr)
+				}
+				if !sleepCtx(ctx, cfg.PollInterval) {
+					return
+				}
+				continue
+			}
 		}
 
 		cfg.Logger.Info("[%s/w%d] claimed job %s (attempt %d/%d)", cfg.NodeID, idx, job.Filename, job.Attempts, cfg.MaxAttempts)
