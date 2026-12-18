@@ -42,7 +42,16 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 	}
 
 	mu := uploader.NewMastersUploader()
-	avail := mu.AvailableMasters()
+	fileSizeHint := p.FileSize
+	if fileSizeHint <= 0 {
+		if st, statErr := os.Stat(filePath); statErr == nil {
+			fileSizeHint = st.Size()
+		}
+	}
+	// Size-filtered host list: a host whose per-file ceiling this recording
+	// exceeds (MewPocket tier cap, FreeDL's free cap) is skipped up front
+	// instead of being attempted and journaled as a failure.
+	avail := mu.HostsForSize(fileSizeHint)
 	if len(avail) == 0 {
 		return fmt.Errorf("no master archive hosts configured for %s", filename)
 	}

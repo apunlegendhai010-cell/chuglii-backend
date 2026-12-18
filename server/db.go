@@ -1944,7 +1944,7 @@ func mergeNewestFirst(recent, older []string) []string {
 // playback-classified.
 func isMasterArchiveHost(host string) bool {
 	switch host {
-	case "Uploadg", "Origrid", "Hxfile", "FreeDL":
+	case "Uploadg", "MewPocket", "Origrid", "Hxfile", "FreeDL":
 		return true
 	}
 	return false

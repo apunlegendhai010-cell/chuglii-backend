@@ -321,3 +321,38 @@ curl -F reqtype=fileupload -F fileToUpload=@small.bin \
      https://mew-pocket.de5.net/user/api.php             # → plain-text file URL
 curl -r 0-1023 -D- https://mew-pocket.de5.net/files/<name>  # → 206 + Content-Range
 ```
+
+---
+
+## 10. Implementation status — P1 + P2 SHIPPED (2026-12-18)
+
+The host is integrated as a **Catbox-protocol uploader** (the shape the app
+actually serves): one multipart `POST /user/api.php` with
+`reqtype=fileupload` + `userhash`, answered with the bare URL as plain text. No
+account cookie, no presigned multipart, no probing of the app's internals — it
+behaves exactly like `catbox.moe` with a userhash.
+
+| piece | file | notes |
+|---|---|---|
+| uploader | `uploader/mewpocket.go` | streams from disk (never buffers a 4 GB master), 3 tries on transport/5xx, **413 = final size skip**, **401 → 60 min fleet-wide backoff**, 503/507 → 30 min backoff, `Delete()` for the reaper, `MEWPOCKET_MAX_FILE` tier ceiling (default 8 GiB) |
+| master tier | `uploader/masters.go` | `MasterHosts = [Uploadg, MewPocket]`, both master-only (`IsMasterHost`), `HostsForSize()` skips a host the file exceeds instead of journaling a failure |
+| recorder wiring | `channel/pipeline_masters.go` | size-filtered host list (`mu.HostsForSize`) |
+| processor download | `processnode/download_mewpocket.go` | Range/resume/`416`-complete handling, dead-link detection, `*`-form `Content-Range` parsing, 5 tries |
+| download order | `processnode/download.go` | `[MewPocket, Origrid, Uploadg]` — quota-free tier first |
+| journal visibility | `database/processing_queue.go`, `database/supabase.go`, `server/db.go` | `MewPocket` recognised as a master link (never leaks into `recordings.links`) |
+| secrets | `.github/workflows/secure-rdp.yml` | `MEWPOCKET_BASE_URL` (defaults to the live instance), `MEWPOCKET_USERHASH`, `MEWPOCKET_TOKEN`, `MEWPOCKET_MAX_FILE` |
+| tests | `uploader/mewpocket_test.go`, `processnode/download_mewpocket_test.go`, `uploader/masters_test.go` | protocol shape, streamed bytes, size skip, 401 backoff, 413 final, 5xx retry, master-only classification, full/resume/complete/dead-link downloads |
+
+Verified: `go build ./...`, `go vet`, and `go test ./uploader/ ./processnode/
+./server/ ./channel/ ./database/` all pass (9 new MewPocket/download tests).
+
+**Still required to go live (operator, 5 minutes):** set the repo secret
+`MEWPOCKET_USERHASH` (the archive account's `userhash`) — and, if the instance's
+per-file ceiling stays at 2 GB, keep `MEWPOCKET_MAX_FILE=2gb` so the tier skips
+the 46 % of masters above it instead of failing them. Until the secret exists the
+uploader reports itself unavailable and the fleet behaves exactly as before.
+
+**Next (P3, not yet shipped):** processor publishes its Uploadg quota-breaker
+state to `app_settings` so recorders can decide to dual-upload only during an
+outage, the archive reaper (`MEWPOCKET_RETENTION_H`) that deletes each copy once
+the fan-out has landed, and the `mewpocket` section in `scripts/fleet-sweep.mjs`.

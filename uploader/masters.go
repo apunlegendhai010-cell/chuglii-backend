@@ -56,7 +56,16 @@ import (
 //   - FreeDL (2026-12-16, same day as integration): uploads fine but free
 //     downloads run a 60 s countdown + hCaptcha + an ad-gate, and its API
 //     blocks direct links entirely ("This function not allowed in API").
-var MasterHosts = []string{"Uploadg"}
+//
+// MewPocket (mew-pocket.de5.net, our own instance) was added 2026-12-18 as the
+// quota-free second master: Uploadg's daily API DOWNLOAD limit (429
+// pat_download_limit_exceeded) starves the processing node for hours every day,
+// and no retry logic can work around a hard daily cap. The recording node
+// archives to it in addition to Uploadg, and node-6 prefers it when pulling the
+// master back (no download quota, Range/resume). Its links are master-only for
+// exactly the same reason Uploadg's are: /files/<name> is a download page, not
+// a player.
+var MasterHosts = []string{"Uploadg", "MewPocket"}
 
 // LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
 // anymore, but their existing journal links remain master-only.
@@ -64,7 +73,7 @@ var LegacyMasterHosts = []string{"Origrid", "Hxfile", "FreeDL"}
 
 // masterJournalHosts are the fan-out hosts whose journal links must never
 // leak into playback upload_links.
-var masterJournalHosts = []string{"Uploadg"}
+var masterJournalHosts = []string{"Uploadg", "MewPocket"}
 
 var masterHostSet = func() map[string]bool {
 	m := map[string]bool{}
@@ -90,6 +99,36 @@ var masterFileSizeCaps = map[string]int64{
 	"FreeDL": freedlMaxFileSize,
 }
 
+// masterHostsForSize returns the archive hosts worth trying for a file of the
+// given size: a host whose per-file ceiling the file exceeds is skipped instead
+// of being attempted and failing.
+func masterHostsForSize(m *MastersUploader, size int64) []string {
+	avail := m.AvailableMasters()
+	if size <= 0 {
+		return avail
+	}
+	out := make([]string, 0, len(avail))
+	for _, h := range avail {
+		if cap, ok := masterFileSizeCaps[h]; ok && size > cap {
+			continue
+		}
+		if h == "MewPocket" && m.mewPocket != nil {
+			if lim := m.mewPocket.MaxFileSize(); lim > 0 && size > lim {
+				continue
+			}
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// MasterHostsForSize exposes the archive-host ceiling logic to callers that
+// only need to know whether a second master copy is possible at all.
+func (m *MastersUploader) HostsForSize(size int64) []string {
+	m.AvailableMasters()
+	return masterHostsForSize(m, size)
+}
+
 // MastersUploader uploads one file to every configured archive host in
 // parallel and returns per-host results. Failures are per-host: an archive
 // host being down never blocks the recording (the playback fan-out already
@@ -97,6 +136,7 @@ var masterFileSizeCaps = map[string]int64{
 type MastersUploader struct {
 	uploadg   *UploadgUploader
 	freedl    *FreedlUploader
+	mewPocket *MewPocketUploader
 	available map[string]uploaderFunc
 	once      sync.Once
 }
@@ -104,8 +144,9 @@ type MastersUploader struct {
 // NewMastersUploader builds the archive-tier uploader set from env.
 func NewMastersUploader() *MastersUploader {
 	return &MastersUploader{
-		uploadg: NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
-		freedl:  NewFreedlUploader(),
+		uploadg:   NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
+		freedl:    NewFreedlUploader(),
+		mewPocket: NewMewPocketUploader(),
 	}
 }
 
@@ -118,6 +159,9 @@ func (m *MastersUploader) AvailableMasters() []string {
 		}
 		if m.freedl.keys.count() > 0 {
 			m.available["FreeDL"] = m.freedl.UploadWithProgress
+		}
+		if m.mewPocket.Configured() {
+			m.available["MewPocket"] = m.mewPocket.UploadWithProgress
 		}
 	})
 	out := make([]string, 0, len(m.available))

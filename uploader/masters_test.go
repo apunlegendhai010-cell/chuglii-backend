@@ -310,8 +310,23 @@ func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
 			t.Fatalf("%s must still be recognized as a legacy master host", retired)
 		}
 	}
-	if len(MasterHosts) != 1 || MasterHosts[0] != "Uploadg" {
-		t.Fatalf("Uploadg must be the only active master host (machine-downloadable policy), got %v", MasterHosts)
+	// POLICY UPDATE 2026-12-18: the active set is Uploadg (permanent archive)
+	// plus MewPocket (our own instance) — the only two hosts that are both
+	// machine-downloadable AND not captcha-gated. MewPocket was added because
+	// Uploadg's daily API download limit starves the processing node for hours
+	// every day; both are download-only archives whose links never reach the
+	// site player.
+	want := []string{"Uploadg", "MewPocket"}
+	if len(MasterHosts) != len(want) {
+		t.Fatalf("active master hosts = %v, want %v", MasterHosts, want)
+	}
+	for i, h := range want {
+		if MasterHosts[i] != h {
+			t.Fatalf("MasterHosts[%d] = %q, want %q (full set %v)", i, MasterHosts[i], h, MasterHosts)
+		}
+		if !IsMasterHost(h) {
+			t.Fatalf("%s must be classified master-only", h)
+		}
 	}
 }
 

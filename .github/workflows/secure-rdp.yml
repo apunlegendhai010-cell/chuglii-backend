@@ -118,6 +118,16 @@ jobs:
       # these at stageUploadMasters).
       UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
       FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
+      # MewPocket (mew-pocket.de5.net, our own instance) — the quota-free second
+      # master. It speaks the Catbox protocol (reqtype=fileupload + userhash),
+      # so it needs only the base URL and the archive account's userhash.
+      # Uploadg enforces a DAILY download limit that starves node-6 for hours;
+      # this copy is what keeps the fan-out alive then. Leave the secret unset
+      # to disable the tier (the uploader reports itself unavailable).
+      MEWPOCKET_BASE_URL: ${{ secrets.MEWPOCKET_BASE_URL || 'https://mew-pocket.de5.net' }}
+      MEWPOCKET_USERHASH: ${{ secrets.MEWPOCKET_USERHASH }}
+      MEWPOCKET_TOKEN: ${{ secrets.MEWPOCKET_TOKEN }}
+      MEWPOCKET_MAX_FILE: ${{ secrets.MEWPOCKET_MAX_FILE || '8gb' }}
 
     steps:
       - uses: actions/checkout@v5

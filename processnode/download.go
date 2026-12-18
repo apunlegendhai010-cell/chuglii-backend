@@ -33,12 +33,17 @@ import (
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 // downloadMasterURLs is the preference order for pulling a recording back
-// from the master archives. Origrid is the legacy token page (/dl/<token>);
-// Uploadg is the permanent primary (share-gate proof-of-work + download
-// ticket). Hxfile and FreeDL were dropped 2026-12-16 — their free downloads
-// are captcha-gated (reCAPTCHA / hCaptcha+ad-gate), so attempts only burn
-// time; their copies remain for manual browser recovery via the journal.
-var downloadMasterURLs = []string{"Origrid", "Uploadg"}
+// from the master archives.
+//
+// MewPocket first: it is our own instance and the only tier with NO daily
+// download quota and no anti-bot gate, so it is both the fastest and the only
+// source that survives Uploadg's `pat_download_limit_exceeded` window (which
+// starved the fleet for 17 h on 2026-12-18). Uploadg next — the permanent
+// archive that holds every recording. Origrid is the legacy token page
+// (/dl/<token>). Hxfile and FreeDL were dropped 2026-12-16: their free
+// downloads are captcha-gated, so attempts only burn time; their copies remain
+// for manual browser recovery via the journal.
+var downloadMasterURLs = []string{"MewPocket", "Origrid", "Uploadg"}
 
 // DownloadMaster downloads a recording from one of its master-archive links
 // into dest (a file path). When expectedHash is non-empty the downloaded
@@ -59,6 +64,8 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 		// a permanent/missing-file error discards it.
 		var err error
 		switch host {
+		case "MewPocket":
+			err = downloadMewPocket(ctx, link, part, logf)
 		case "Origrid":
 			err = downloadOrigrid(ctx, link, part, logf)
 		case "Uploadg":
