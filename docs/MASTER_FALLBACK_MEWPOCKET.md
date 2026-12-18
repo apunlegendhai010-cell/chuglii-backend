@@ -1,0 +1,323 @@
+# MewPocket (`mew-pocket.de5.net`) as the master-archive fallback — plan
+
+Status: **verified live 2026-12-18 17:15–17:40Z** against the running instance and
+its source (`apunlegendhai010-cell/catbox-bot`, the hub; `catbox-bot-1..4`, the spokes).
+
+## 0. Verdict
+
+**Yes — it can carry the master tier, and it fixes the exact failure that stalled
+the fleet today** (Uploadg's *daily API download* quota, `pat_download_limit_exceeded`,
+which no amount of retry logic can work around). It is our own app, so the blocking
+limits (2 GB/file, 5 GiB/account) are config knobs, not walls.
+
+Recommended role: **short-window, download-friendly second master tier**, not a
+replacement for Uploadg's permanent archive:
+
+| tier | host | role | retention |
+|---|---|---|---|
+| T1 permanent archive | Uploadg (999 TB) | one copy of everything, forever | permanent |
+| T2 fast/quota-free copy | **MewPocket** (HF storage buckets) | the copy the *processor actually reads*, no download quota, Range/resume | rolling N hours, deleted after the fan-out completes |
+| T3 playback fan-out | Vidara/VOE/GoFile/Uqload/AsiaStream/DoodStream/LuluStream/VikingFile | site players | unchanged |
+
+The processor reads a master within minutes-to-hours of the upload, so T2 only has
+to hold **the queue backlog**, not the whole archive — a few hundred GB instead of
+1.7 TB/day.
+
+## 1. What was measured (not assumed)
+
+| probe | result |
+|---|---|
+| `GET /` | `200`, `MewPocket` SPA shell (3.4 KB) |
+| `GET /api/config` | `maxFileSize 20 MB` (Discord path), `maxUploadSize 2 GB`, `largeUploadRequiresAccount true` (>20 MB needs an account), `largeUserQuota 5 GiB`, two buckets `pub`/`priv`, **250 GiB each**, headroom 245 GiB + 250 GiB, both `healthy` |
+| `POST /user/api.php` (Catbox-compatible, 4 KB anonymous) | `200` + plain-text `https://mew-pocket.de5.net/files/l3gmex.bin`, `x-ratelimit-limit: 40` |
+| `HEAD /files/…` | `200`, `Accept-Ranges: bytes`, `Cache-Control: public, max-age=…immutable` |
+| `GET /files/…` with `Range: bytes=0-99` | **`206 Partial Content` + `Content-Range`** → resumable, machine-downloadable |
+| 19 MB anonymous upload → download | upload ≈ 20.7 s cold; download 0.81 MB/s cold, **1.66 MB/s warm** (Discord transport, proxied — the >20 MB path is *not* Discord, see below) |
+| 25 MB anonymous upload | `413` — "Files up to 20.0 MB go to Discord. Larger files (up to 2.00 GB) use the direct bucket upload." |
+| `POST /api/uploads` (no session) | `413 That file is too large.` |
+| `POST /user/api.php` with a bogus Bearer | `401 That API token is not valid.` |
+| `GET /api/metrics` | `{"ok":true,"backend":"supabase","storage":"discord","cache":{"remoteReady":false}, "large":{...headroom...}}` — public, ideal pre-flight for the fleet |
+| retention (app's own FAQ/legal text) | regular uploads have **no automatic expiry**; temporary links 1/12/24/72 h; owner can delete; signed-out uploads can't be deleted |
+| blocked extensions | `.exe .scr .doc .jar` (`.mp4` fine) |
+| transports | ≤ `MAX_FILE_SIZE` → **Discord attachments**; above → **S3-compatible storage buckets (Hugging Face)**, presigned multipart, bytes never touch the hub |
+| download delivery | `FILE_DELIVERY=proxy` (streams through the origin, Range honoured) or `redirect` (302 to the public bucket/CDN URL) |
+
+### Fleet-side sizing (from Supabase, 2026-12-17 → 18)
+
+| metric | value |
+|---|---|
+| recordings | 1 547 in ~41 h ≈ **900/day** |
+| average master | **1.94 GiB** |
+| daily master volume | **≈ 1.7 TB/day** |
+| files > 2 GiB | **705 (46 %)** — 2.05 TB of the sample |
+| largest observed | 4.43 GiB |
+| processor throughput today | 164 jobs (all before 08:12Z) → **5–7× short of production** |
+| queue now | 538 pending ≈ 941 GB, 628 failed |
+
+Consequences:
+* `HF_MAX_OBJECT_SIZE` **must** go to ≥ 8 GB or 46 % of masters cannot use the tier.
+* A *permanent* mirror of production is impossible on free buckets (≈ 1.7 TB/day);
+  a **rolling window** is the only sane shape.
+
+## 2. Instance changes needed (the MewPocket host)
+
+All are documented env knobs in `catbox-bot/src/config.js` (no code change needed
+for P0/P1):
+
+```ini
+# ---- large-file ceiling: covers the 4.43 GiB worst case with headroom
+HF_MAX_OBJECT_SIZE=8gb              # default 2gb; provider allows ~500gb
+
+# ---- accounting: the app's own per-bucket / per-user ceilings
+HF_ACCOUNT_QUOTA=1tb                # default 250gb per bucket
+HF_USER_QUOTA=3tb                   # default 5gb — the block today
+
+# ---- throughput for a 1.9 GiB master: 64 parts of 32 MiB, 8 in flight
+HF_PART_SIZE=33554432               # default 8 MiB
+HF_PART_CONCURRENCY=8               # default 4 (max 16)
+
+# ---- downloads: redirect straight to the bucket's CDN (fastest for the processor)
+FILE_DELIVERY=redirect
+
+# ---- keep the Discord path for guests/small files as-is
+MAX_FILE_SIZE=20mb
+
+# ---- automation: monitoring + prune + user management
+ADMIN_TOKEN=<long-random>
+
+# ---- add a dedicated archive bucket (one more 1 TiB of headroom)
+HF_ACCOUNTS=[{"id":"pub","namespace":"<hf-ns>","bucket":"mewpocket","accessKey":"…","secretKey":"…"},
+             {"id":"archive","namespace":"<hf-ns2>","bucket":"mewpocket-archive","accessKey":"…","secretKey":"…"}]
+```
+
+Optional (only if the master tier outgrows one hub): `NODE_MODE=node` spokes
+(`catbox-bot-1..4` already exist) with `NODE_UPLOAD_SECRET` + `CONTROL_PLANE_URL`;
+the hub forwards to the least-loaded healthy spoke. This scales the **Discord**
+(≤20 MB) path and CPU (derivatives), not the HF bucket path — the bucket is the
+capacity that matters here.
+
+## 3. Protocol reference (verified against `src/hfUpload.js`, `src/uploadSessions.js`)
+
+### 3.1 Small path (≤ `MAX_FILE_SIZE`) — Catbox-compatible
+```
+POST {base}/user/api.php                       (multipart/form-data)
+  reqtype=fileupload
+  fileToUpload=@file
+  userhash=<account hash>                      (optional; needed for library/delete)
+  Authorization: Bearer mwp_…                  (or X-API-Key)
+→ 200 text/plain  https://…/files/<shortname>
+```
+### 3.2 Large path (> `MAX_FILE_SIZE`) — presigned multipart to storage buckets
+```
+1) POST {base}/api/hf/uploads        (JSON)
+   { originalName, mime, size, userhash, sha256?, visibility? }
+→ 200 { uploadId, partSize, partCount }                 # part URLs are NOT returned here
+→ 202 { complete:true, url }                            # sha256 dedup hit, no upload needed
+
+2) POST {base}/api/hf/uploads/{sid}/parts   (JSON, auth = capability token)
+   { token, numbers:[1..N] }
+→ 200 { partSize, partCount, parts:[{number, url}] }    # presigned PUT URLs, re-signable
+
+3) PUT <part.url>   (raw bytes, no auth header)
+→ 200/206 + ETag per part    ... 8–16 in flight
+
+4) POST {base}/api/hf/uploads/{sid}/complete  (JSON)
+   { token, parts:[{number, etag, size}] }
+→ 202 { status:'ready', url: "https://…/files/<shortname>" }
+
+Resume: POST /api/hf/uploads/{sid}/parts with no numbers → { received, parts[] }
+Errors: 401 session invalid · 413 over quota/limit · 503 no bucket available · 507 all buckets full
+```
+Notes that matter for the client:
+* auth for this path is either the **session cookie** or a **real `userhash` in the
+  body** (`ownerOf()` looks the account up — a made-up hash is rejected). So no
+  cookie jar is required if we hold the account's `userhash`.
+* part URLs are short-lived (`presignTtlSeconds`, ≤6 h) and must be **re-signed**
+  on `403` rather than restarting the upload.
+* `complete` is **idempotent** (returns the same link on retry) — safe to retry.
+* the hub can also fetch a URL itself: `reqtype=urlupload&url=<direct https link>`
+  (SSRF-guarded) — useful for migrating masters without burning node bandwidth.
+
+### 3.3 Download
+```
+GET {base}/files/<name>            Accept-Ranges: bytes → 206 + Content-Range
+                                   (redirect mode 302s to the bucket CDN URL)
+```
+
+## 4. Fleet code plan (file by file)
+
+### 4.1 `uploader/mewpocket.go` (new, ~350 lines)
+```go
+type MewPocketLimits struct {
+    MaxSmallFile   int64          // /api/config maxFileSize
+    MaxObjectSize  int64          // /api/config maxUploadSize (large path ceiling)
+    UserQuota      int64
+    BucketHeadroom int64          // sum of /api/metrics large.accounts[].headroomBytes
+    Available      bool
+}
+
+func NewMewPocketUploader(base, userhash, token string) *MewPocketUploader
+func (u *MewPocketUploader) Limits(ctx) (MewPocketLimits, error)   // 5 min cache, shared
+func (u *MewPocketUploader) Upload(ctx, path string) (string, error)
+    // size <= MaxSmallFile → uploadSmall();  else uploadLarge()
+func (u *MewPocketUploader) uploadSmall(...)  // POST /user/api.php (Bearer token)
+func (u *MewPocketUploader) uploadLarge(...)  // §3.2, 32 MiB parts, 8 in flight,
+                                              //  re-sign on 403, resume from `received`,
+                                              //  429 → honour Retry-After
+func (u *MewPocketUploader) Delete(ctx, names ...string) error    // reqtype=deletefiles
+```
+Reuse the existing patterns: `acquireHostSem("MewPocket")`, `isFailFastError`,
+`disableHostFor` + `publishHostBackoff` (so a 507/503 pauses the host fleet-wide
+exactly like ImgChest's quota strike).
+
+### 4.2 `processnode/download_mewpocket.go` (new, ~120 lines)
+Plain Range GET + resume, no PoW/anti-bot:
+```go
+func downloadMewPocket(ctx, shareURL, dest string, logf) error
+//  - Range: bytes=<written>- ; accept 200 (restart) or 206 (resume, verify Content-Range start)
+//  - follow redirects (HF CDN); verify Content-Range total == expected when known
+//  - 429 → backoff; 403/404/410 → permanent (drop .part)
+```
+Mirrors `downloadOrigrid`, which is already the simplest of the three; the
+`verifyDownloadedFile(part, expectedHash)` step stays unchanged.
+
+### 4.3 `uploader/masters.go`
+```go
+var MasterHosts = []string{"Uploadg", "MewPocket"}   // permanent first, quota-free second
+var masterJournalHosts = []string{"Uploadg", "MewPocket"}  // <- never leak to the site player
+
+type masterSpec struct {
+    name        string
+    maxFile     int64        // 0 = no per-file cap we know of
+    downloadable bool
+    needsAccount bool
+}
+func MasterHostsForSize(size int64) []string
+func IsMasterHost(h string) bool     // unchanged behaviour, new member
+```
+`IsMasterHost` is already used by the reconcile sweep, `uploadToPlaybackHosts`,
+`safeInCloud` and `masterJournalHosts`; adding `MewPocket` there is what keeps its
+links out of `recordings.links` / the site's server switcher.
+
+### 4.4 `processnode/download.go`
+```go
+var downloadMasterURLs = []string{"MewPocket", "Uploadg", "Origrid", "FreeDL"}
+// MewPocket first: no daily quota, no share-gate, Range-native.
+switch host { case "MewPocket": err = downloadMewPocket(...) }
+```
+Keep the existing `isUploadgQuotaError` fast-abort; it now only fires when
+MewPocket has no copy either.
+
+### 4.5 `channel/pipeline_masters.go` (recorder side — choose where to archive)
+```go
+// Always: Uploadg (permanent archive).
+// Additionally: MewPocket when ANY of
+//   - size <= mewpocket limit AND the processor's Uploadg quota breaker is armed
+//   - size > uploadgPendingSafeLimit (the 10 GB resumable-buffer ceiling)
+//   - the Uploadg leg just failed with 422/423/429/5xx
+```
+The processor publishes its quota state so recorders can react without guessing:
+new `server` helper writing `app_settings` key `processor:uploadg_quota`
+`{armed_until, updated_at}`; `processnode/worker.go` calls it when the breaker arms
+and when it clears. Recorders read it with a 5-minute cache.
+
+Rationale: a blanket dual-upload doubles master egress (≈1.7 TB/day extra on the
+recorders). State-driven dual-upload costs nothing on healthy days and saves the
+site on bad ones.
+
+### 4.6 `scripts/fleet-sweep.mjs` — new `mewpocket` section
+* `GET /api/metrics` → per-bucket `usedBytes/quotaBytes/healthy/draining`, warn at
+  85 %, page at 95 %.
+* HEAD the newest MewPocket master in `upload_journal` + one 1-byte Range probe
+  (liveness of the exact URL shape the processor consumes).
+* `GET /api/config` → alert when `largeUploadRequiresAccount` flips or `maxUploadSize`
+  drops below the largest pending master.
+
+### 4.7 Reaper (`cmd/mewpocket-reaper`, mirroring `cmd/reconcilelinks`)
+```
+for masters on MewPocket older than MEWPOCKET_RETENTION_H (default 48 h):
+    if recording has >=1 playback link AND Uploadg journal success exists:
+        reqtype=deletefiles (batch, one call per 50 names)
+```
+This is what keeps T2 at "backlog-sized" instead of "archive-sized". Dry-run flag.
+
+## 5. Backpressure & failure handling
+
+| signal | action |
+|---|---|
+| `507` (all buckets full) / `503` | `disableHostFor("MewPocket", 30 m)` + fleet-published backoff; recorders fall back to Uploadg only |
+| `429` / `Retry-After` | honour the delay (upload: up to 3 tries; the API is throttled at 40 req/window) |
+| `413` quota for the archive account | alert once, then treat the tier as unavailable until the reaper frees space |
+| `401` invalid session/token | fail fast, alert (credentials rotated) |
+| part `403` | re-sign that part once, then retry the byte range |
+| `complete` 409/500 | retry (idempotent by object key) |
+
+## 6. Capacity & cost model
+
+| scenario | MewPocket footprint | notes |
+|---|---|---|
+| backlog-only (recommended) | queue depth ≈ **0.5–1 TB** | reaper deletes each master right after its fan-out completes |
+| 24 h rolling window | ≈ **1.7 TB** | safer if the processor lags a full day |
+| permanent mirror | 1.7 TB/day, unbounded | **not** proposed — needs paid buckets |
+| outage mode (Uploadg download quota armed) | grows at production rate until the quota resets | this is the case that saves the site today |
+
+Bucket arithmetic: at `HF_ACCOUNT_QUOTA=1tb` per bucket, three buckets cover the
+24 h window; `HF_USER_QUOTA` must be ≥ the window size the reaper allows.
+
+## 7. Rollout
+
+**P0 — instance config + credentials (30 min, no code)**
+1. Raise the five env limits in §2, redeploy the hub.
+2. Create account `archive` → copy its `userhash`; mint an API token (`POST /api/tokens`)
+   → store as fleet secrets `MEWPOCKET_USERHASH` / `MEWPOCKET_TOKEN`.
+3. Acceptance: upload a **3.2 GB** file (the largest class), then
+   `curl -r 0-1023 https://…/files/<name>` → `206` + correct `Content-Range`;
+   measure throughput (expect the bucket/CDN path to be far faster than the 1.6 MB/s
+   Discord path measured here).
+
+**P1 — master upload (2–3 h)**
+`uploader/mewpocket.go` + `masters.go` + secrets. Canary: dual-upload the next 10
+recordings; verify `upload_journal` rows (`host=MewPocket`), links resolve, and that
+`recordings.links`/`embed_url` never contain `MewPocket`.
+
+**P2 — processor download (2 h)**
+`processnode/download_mewpocket.go` + `downloadMasterURLs` order. Acceptance: stop
+the Uploadg quota path (real, or by forcing the error) and confirm the processor
+completes jobs and publishes links with MewPocket as the source; `done` count rises.
+
+**P3 — automation (half day)**
+Breaker-state publishing (§4.5) + reaper + fleet-sweep section + alerts.
+
+**Rollback:** remove `MewPocket` from `MasterHosts`/`downloadMasterURLs` — the
+journal keeps its rows (they are master-only by construction) and Uploadg behaviour
+is untouched.
+
+## 8. Risks & mitigations
+
+| risk | mitigation |
+|---|---|
+| **Adult content on Discord/HF-CDN-backed storage** can get the bot or bucket banned (this is why Hxfile/BuzzHeavier died) | keep Uploadg the permanent archive; T2 is disposable; own instance + own buckets; reaper keeps exposure short |
+| single hub instance = single point of failure for T2 | spokes exist (`catbox-bot-1..4`); on T2 outage the fleet falls back to Uploadg-only (today's behaviour) |
+| the site's `MAX_FILE_SIZE` (Discord) is not raisable — Discord's own attachment cap | irrelevant: our masters use the bucket path |
+| fleet egress doubles if we dual-upload blindly | state-driven dual-upload (§4.5) |
+| `cache.remoteReady:false` (Redis not wired in production) | metadata is re-queried per range; harmless for a few hundred downloads/day, worth wiring `REDIS_HTTP_URL` if the tier grows |
+| per-user quota is a hard 413 | reaper + `HF_USER_QUOTA` sized to the window; alert at 85 % |
+
+## 9. Immediate next actions
+
+1. Confirm the bucket path throughput and the >2 GiB ceiling with a 3.2 GB test (P0.3).
+2. Decide the window (`MEWPOCKET_RETENTION_H`): 48 h default, 24 h if buckets are tight.
+3. Then implement P1 → P2 in this repo (`chuglii-backend` + `node-1..6`), reusing
+   `host_backoffs`, `publishHostBackoff` and the journal as they are.
+
+---
+
+### Appendix — probe commands used
+
+```bash
+curl -s https://mew-pocket.de5.net/api/config            # limits + bucket headroom
+curl -s https://mew-pocket.de5.net/api/metrics           # live storage/health snapshot
+curl -F reqtype=fileupload -F fileToUpload=@small.bin \
+     https://mew-pocket.de5.net/user/api.php             # → plain-text file URL
+curl -r 0-1023 -D- https://mew-pocket.de5.net/files/<name>  # → 206 + Content-Range
+```
