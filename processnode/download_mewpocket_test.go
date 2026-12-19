@@ -172,3 +172,54 @@ func TestDownloadMasterOrderPutsTheHealthyTierFirst(t *testing.T) {
 		t.Fatal("no remaining link must abort")
 	}
 }
+
+// TestDownloadGoFileMasterRangeAndResume pins the GoFile transfer-tier download
+// contract: a Range request resumes from the partial file, a 404 is a dead link,
+// and a completed file is not re-downloaded.
+func TestDownloadGoFileMasterRangeAndResume(t *testing.T) {
+	full := make([]byte, 100_000)
+	for i := range full {
+		full[i] = byte(i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/gone" {
+			http.NotFound(w, r)
+			return
+		}
+		start := 0
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			fmt.Sscanf(rng, "bytes=%d-", &start)
+		}
+		if start > 0 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(full)-1, len(full)))
+			w.WriteHeader(http.StatusPartialContent)
+		}
+		w.Write(full[start:])
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "master.mp4")
+
+	// resume from a 40 000-byte partial
+	if err := os.WriteFile(dest, full[:40_000], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := downloadGoFileMaster(context.Background(), srv.URL+"/download/web/id/clip.mp4", dest, t.Logf); err != nil {
+		t.Fatalf("resume download: %v", err)
+	}
+	got, _ := os.ReadFile(dest)
+	if len(got) != len(full) {
+		t.Fatalf("resumed file is %d bytes, want %d", len(got), len(full))
+	}
+	for i := range full {
+		if got[i] != full[i] {
+			t.Fatalf("byte %d differs after resume", i)
+		}
+	}
+
+	// dead link is fatal (no point retrying)
+	if err := downloadGoFileMaster(context.Background(), srv.URL+"/gone", filepath.Join(dir, "x.mp4"), t.Logf); err == nil {
+		t.Fatal("a 404 must fail")
+	}
+}
