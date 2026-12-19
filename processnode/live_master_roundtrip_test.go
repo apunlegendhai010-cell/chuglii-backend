@@ -75,7 +75,7 @@ func TestLiveMasterRoundtrip(t *testing.T) {
 		// downloader matches by recording filename. Passing "" would grab the
 		// newest entry in the whole account (a real recording).
 		dest := filepath.Join(dir, "dl_"+host+".mp4")
-		derr := DownloadMaster(context.Background(), map[string]string{host: link}, dest, filepath.Base(local), wantHash, t.Logf)
+		_, derr := DownloadMaster(context.Background(), map[string]string{host: link}, dest, filepath.Base(local), wantHash, t.Logf)
 		if derr != nil {
 			// Captcha-gated free downloads are a documented skip, not a bug.
 			if isCaptchaGate(derr) {

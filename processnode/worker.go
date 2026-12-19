@@ -121,6 +121,25 @@ func (c *Config) cacheDir() string   { return filepath.Join(c.WorkDir, "cache") 
 // activeJobCount is reported in the node heartbeat as current_load.
 var activeJobCount atomic.Int32
 
+// uploadgQuotaStateRepublished is the unix second of the last throttled
+// republish, so keeping the fleet state fresh costs one write per minute.
+var uploadgQuotaStateRepublished atomic.Int64
+
+// republishUploadgQuotaState re-asserts the armed state at most once a minute.
+func republishUploadgQuotaState(until time.Time) {
+	if until.IsZero() {
+		return
+	}
+	now := time.Now().Unix()
+	if last := uploadgQuotaStateRepublished.Load(); now-last < 60 {
+		return
+	}
+	uploadgQuotaStateRepublished.Store(now)
+	if perr := server.PublishUploadgDownloadQuotaState(until, "pat_download_limit_exceeded"); perr == nil {
+		uploadgQuotaStatePublished.Store(true)
+	}
+}
+
 // uploadgQuotaStatePublished is set when this session published an Uploadg
 // download-quota outage to the fleet state, so the "quota is over" write only
 // happens once instead of on every completed job.
@@ -207,8 +226,10 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 		// recordings are the ones with a usable master), and skip a job whose
 		// masters are all on the blocked host without touching its retry budget.
 		quotaOutage := false
+		quotaUntil := time.Time{}
 		if until, active := uploadgQuotaOutageActive(); active {
 			quotaOutage = true
+			quotaUntil = until
 			if idx == 0 {
 				cfg.Logger.Warn("[%s/w%d] uploadg download quota outage until %s — preferring recordings archived on a readable host",
 					cfg.NodeID, idx, until.Format(time.RFC3339))
@@ -257,6 +278,12 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 		// hand it straight back (retry budget untouched) and look at the next row
 		// instead of burning a download attempt on it.
 		if quotaOutage {
+			// Keep the fleet-wide state honest for the whole armed window. The
+			// recorders read it to decide whether to archive to Uploadg or to the
+			// fallback tier; it was cleared by a MewPocket download on
+			// 2026-12-19 and the recorders went back to Uploadg-only archives
+			// while its reads were still blocked.
+			republishUploadgQuotaState(quotaUntil)
 			if masters, mErr := client.GetMasterJournalLinks(job.Filename); mErr == nil && len(masters) > 0 && mastersAllOnUploadg(masters) {
 				if rErr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rErr != nil {
 					cfg.Logger.Warn("[%s/w%d] release uploadg-blocked %s: %v", cfg.NodeID, idx, job.Filename, rErr)
@@ -463,12 +490,16 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 			os.Remove(cachePath + ".part")
 		}
 	}
+	masterHost := ""
 	if st, serr := os.Stat(cachePath); serr != nil || st.Size() == 0 {
 		dlStart := time.Now()
-		if err := DownloadMaster(ctx, links, cachePath, filename, fileHash, logf); err != nil {
-			return fmt.Errorf("download master: %w", err)
+		var dlErr error
+		masterHost, dlErr = DownloadMaster(ctx, links, cachePath, filename, fileHash, logf)
+		if dlErr != nil {
+			return fmt.Errorf("download master: %w", dlErr)
 		}
 		downloadDur = time.Since(dlStart)
+		logf("processing: %s master served by %s", filename, masterHost)
 	}
 	// A completed cache file and any leftover .part are the same content; drop
 	// the part once the master is verified.
@@ -478,10 +509,12 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		return fmt.Errorf("master file missing after download: %w", err)
 	}
 	logf("processing: %s master ready (%d bytes) in %s", filename, st0.Size(), downloadDur.Round(time.Millisecond))
-	// The download leg works again — let the recorders return to Uploadg. Only
-	// write when this process actually published an outage, so a healthy day
-	// costs zero extra database writes per recording.
-	if uploadgQuotaStatePublished.CompareAndSwap(true, false) {
+	// Only a successful UPLOADG read proves the Uploadg quota outage is over —
+	// a MewPocket read says nothing about it. Clearing the fleet state on a
+	// MewPocket download made the recorders go back to Uploadg-only archives
+	// while the quota was still dead (found live 2026-12-19 09:46Z: state said
+	// "clear" while the quota was still armed locally).
+	if masterHost == "Uploadg" && uploadgQuotaStatePublished.CompareAndSwap(true, false) {
 		if cerr := server.ClearUploadgDownloadQuotaState(); cerr != nil {
 			warnf("processing: could not clear the Uploadg quota state: %v", cerr)
 		}
@@ -1079,9 +1112,10 @@ func (u *uploadLogAdapter) Error(format string, a ...any) { u.l.Error(format, a.
 // safer choice if you ever want to re-distribute a recording whose playback
 // copies died. MEWPOCKET_DELETE_AFTER_FANOUT=0 disables the cleanup entirely.
 
-// mewPocketCleanupPlan decides what to do with the MewPocket copy from the
-// journal: "" (nothing to do), "keep" (sole master), or the file name to delete.
-func mewPocketCleanupPlan(entries []database.UploadJournal, keepSole bool) (name, action string) {
+// mewPocketCleanupPlan reports the MewPocket file name to reclaim and whether
+// that copy is the recording's ONLY master (no Uploadg/Origrid success row).
+// An empty name means there is nothing to reclaim.
+func mewPocketCleanupPlan(entries []database.UploadJournal) (name string, soleMaster bool) {
 	var mpLink string
 	otherMaster := false
 	for _, e := range entries {
@@ -1098,16 +1132,9 @@ func mewPocketCleanupPlan(entries []database.UploadJournal, keepSole bool) (name
 		}
 	}
 	if mpLink == "" {
-		return "", ""
+		return "", false
 	}
-	name = uploader.MewPocketNameFromURL(mpLink)
-	if name == "" {
-		return "", ""
-	}
-	if keepSole && !otherMaster {
-		return name, "keep"
-	}
-	return name, "delete"
+	return uploader.MewPocketNameFromURL(mpLink), !otherMaster
 }
 
 // cleanupMewPocketMaster frees the finished recording's MewPocket copy.
@@ -1136,11 +1163,16 @@ func cleanupMewPocketMaster(job *database.ProcessingJob, localPath string, logf,
 		return
 	}
 	keepSole := strings.TrimSpace(os.Getenv("MEWPOCKET_KEEP_SOLE_MASTER")) == "1"
-	name, action := mewPocketCleanupPlan(entries, keepSole)
-	switch action {
-	case "":
+	name, soleMaster := mewPocketCleanupPlan(entries)
+	if name == "" {
 		return
-	case "keep":
+	}
+	// The transfer copy is the ONLY master: it may not be deleted until the
+	// recording has a master somewhere else. Promote it to Uploadg first (the
+	// file is local), and keep it when that cannot be done — a recording with
+	// eight playback links and no master cannot be re-distributed when a host
+	// dies. Deleting without promoting is what lost five masters on 2026-12-19.
+	if soleMaster {
 		if keepSole {
 			logf("processing: %s kept on MewPocket (MEWPOCKET_KEEP_SOLE_MASTER=1 — it is the only master copy)", job.Filename)
 			return

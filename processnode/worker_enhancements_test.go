@@ -131,8 +131,9 @@ func TestFanoutPublishMinHostsIsReachable(t *testing.T) {
 	}
 }
 
-// TestMewPocketCleanupPlan pins the lifecycle of the transfer copy: delete it
-// once the fan-out is done, but never delete the only remaining master.
+// TestMewPocketCleanupPlan pins the lifecycle of the transfer copy: it is
+// deleted after the fan-out, but a copy that is the ONLY master must be promoted
+// to the permanent archive first — deleting it outright loses the recording.
 func TestMewPocketCleanupPlan(t *testing.T) {
 	journal := func(entries ...[2]string) []database.UploadJournal {
 		out := make([]database.UploadJournal, 0, len(entries))
@@ -142,39 +143,33 @@ func TestMewPocketCleanupPlan(t *testing.T) {
 		return out
 	}
 
-	// MewPocket + Uploadg: the transfer copy goes.
-	name, action := mewPocketCleanupPlan(journal(
+	// MewPocket + Uploadg: a real master exists, so nothing has to be promoted.
+	name, sole := mewPocketCleanupPlan(journal(
 		[2]string{"Uploadg", "success"},
 		[2]string{"MewPocket", "success"},
-	), true)
-	if action != "delete" || name != "abc123.mp4" {
-		t.Fatalf("with a permanent Uploadg copy: got (%q,%q), want (abc123.mp4,delete)", name, action)
+	))
+	if name != "abc123.mp4" || sole {
+		t.Fatalf("with a permanent Uploadg copy: got (%q, sole=%v), want (abc123.mp4, sole=false)", name, sole)
 	}
 
-	// MewPocket only: NOT deleted straight away. The planner reports "delete"
-	// with the safety rule off, but the caller promotes the master to Uploadg
-	// first and only deletes once that landed (see TestPromotionKeepsMasterOnFailure).
-	if _, action = mewPocketCleanupPlan(journal([2]string{"MewPocket", "success"}), false); action != "delete" {
-		t.Fatalf("a sole MewPocket master must be queued for the promote-then-delete path, got %q", action)
-	}
-
-	// MewPocket only with MEWPOCKET_KEEP_SOLE_MASTER=1: kept (re-distribute safety).
-	name, action = mewPocketCleanupPlan(journal([2]string{"MewPocket", "success"}), true)
-	if action != "keep" {
-		t.Fatalf("with the safety switch on, the sole master must be kept, got (%q,%q)", name, action)
+	// MewPocket only: it IS the sole master — the caller must promote it before
+	// deleting, otherwise the full chain freezes. This is the 2026-12-19 bug.
+	name, sole = mewPocketCleanupPlan(journal([2]string{"MewPocket", "success"}))
+	if name != "abc123.mp4" || !sole {
+		t.Fatalf("a MewPocket-only master must be flagged sole, got (%q, sole=%v)", name, sole)
 	}
 
 	// No MewPocket copy at all: nothing to do.
-	if _, action = mewPocketCleanupPlan(journal([2]string{"Uploadg", "success"}), false); action != "" {
-		t.Fatalf("without a MewPocket copy nothing must happen, got %q", action)
+	if name, _ = mewPocketCleanupPlan(journal([2]string{"Uploadg", "success"})); name != "" {
+		t.Fatalf("without a MewPocket copy nothing must happen, got %q", name)
 	}
 
 	// A failed MewPocket row is not a copy.
-	if _, action = mewPocketCleanupPlan(journal(
+	if name, _ = mewPocketCleanupPlan(journal(
 		[2]string{"Uploadg", "success"},
 		[2]string{"MewPocket", "failed"},
-	), false); action != "" {
-		t.Fatalf("a failed MewPocket row must not trigger a delete, got %q", action)
+	)); name != "" {
+		t.Fatalf("a failed MewPocket row must not trigger a delete, got %q", name)
 	}
 }
 

@@ -70,7 +70,10 @@ func hasAnyHostLink(links map[string]string, hosts []string) bool {
 // DownloadMaster downloads a recording from one of its master-archive links
 // into dest (a file path). When expectedHash is non-empty the downloaded
 // bytes are sha256-checked against it (the journal's file hash).
-func DownloadMaster(ctx context.Context, links map[string]string, dest, filename, expectedHash string, logf func(string, ...any)) error {
+// The host that actually served the file is returned so the caller can tell
+// whether a healthy Uploadg read proves the quota outage is over (a successful
+// MewPocket read says nothing about Uploadg and must not clear the fleet state).
+func DownloadMaster(ctx context.Context, links map[string]string, dest, filename, expectedHash string, logf func(string, ...any)) (string, error) {
 	var errs []string
 	tried := false
 	order := downloadMasterOrder(links)
@@ -116,7 +119,7 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 					continue
 				}
 				logf("processing: %s download aborted (quota outage): %v", host, err)
-				return fmt.Errorf("download master aborted (%s): %w", host, err)
+				return "", fmt.Errorf("download master aborted (%s): %w", host, err)
 			}
 			errs = append(errs, fmt.Sprintf("%s: %v", host, err))
 			logf("processing: %s download failed: %v", host, err)
@@ -124,18 +127,18 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 		}
 		if rnErr := os.Rename(part, dest); rnErr != nil {
 			os.Remove(part)
-			return fmt.Errorf("rename downloaded file: %w", rnErr)
+			return host, fmt.Errorf("rename downloaded file: %w", rnErr)
 		}
-		return nil
+		return host, nil
 	}
 	if !tried {
 		var hosts []string
 		for h := range links {
 			hosts = append(hosts, h)
 		}
-		return fmt.Errorf("no machine-downloadable master link (have: %s)", strings.Join(hosts, ","))
+		return "", fmt.Errorf("no machine-downloadable master link (have: %s)", strings.Join(hosts, ","))
 	}
-	return fmt.Errorf("all master downloads failed: %s", strings.Join(errs, "; "))
+	return "", fmt.Errorf("all master downloads failed: %s", strings.Join(errs, "; "))
 }
 
 // uploadgQuotaBody reports whether a 429 response body is the Uploadg daily

@@ -556,3 +556,24 @@ left (so the worker breaker releases the job with its retry budget intact).
 
 MewPocket's real role, measured: a **small, slow** transfer buffer (5 GiB per
 user, ~1 MB/s). Fine as a last resort; not a substitute for the permanent tier.
+
+### 13e. Three bugs the 09:5xZ production trace exposed (all fixed 2026-12-19)
+
+1. **Promote never ran.** `mewPocketCleanupPlan(entries, keepSole)` returned
+   `"delete"` for a sole master when `keepSole=false` (the default), so the
+   promote branch was dead code and the MewPocket copy was deleted outright.
+   Five recordings were left with eight playback links and **no master**.
+   The plan now returns `(name, soleMaster)`; a sole master is always promoted
+   first and the copy is kept when the promotion cannot complete.
+2. **A MewPocket download cleared the Uploadg quota state.** The shared
+   `archive:uploadg_download_quota` row said `clear` while Uploadg reads were
+   still `429` — so the recorders went back to Uploadg-only archives (unreadable
+   masters) and the queue grew. `DownloadMaster` now returns the host that
+   served the file and only an **Uploadg** read clears the state; the worker
+   also re-asserts the armed state at most once a minute while the breaker is
+   active, so a stale clear cannot stick.
+3. **MewPocket is slow and small** — see 13d. Host order now follows the breaker.
+
+Also verified in the same trace: the promote → delete handshake works when
+Uploadg accepts the upload, and the album shrank from 5.29 GB to 0.49 GB as the
+completed recordings' copies were reclaimed.
