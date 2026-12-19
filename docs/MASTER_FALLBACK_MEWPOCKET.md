@@ -539,3 +539,20 @@ recording whose master sits on the healthy tier by name, before falling back to
 the queue head. Verified in production the same morning: the queued MewPocket
 masters were picked up, promoted to Uploadg and their copies deleted, returning
 the 5 GiB to the pool.
+
+### 13d. Measured throughput: MewPocket reads at ~1 MB/s (2026-12-19 09:5xZ)
+
+A range probe against a 1.99 GB album master returned **~0.97 MB/s** (20 MB in
+20.5 s). A 2 GB master therefore needs ~35 min — five workers sat in `processing`
+on exactly that while the queue waited. So the host order now follows the
+breaker instead of being a constant:
+
+* Uploadg api healthy → `Uploadg, MewPocket, Origrid` (permanent archive, fast);
+* quota breaker armed → `MewPocket, Origrid, Uploadg`.
+
+And a quota 429 on one host no longer aborts the job when another host still
+holds a copy: the loop tries the next host first and only aborts when nothing is
+left (so the worker breaker releases the job with its retry budget intact).
+
+MewPocket's real role, measured: a **small, slow** transfer buffer (5 GiB per
+user, ~1 MB/s). Fine as a last resort; not a substitute for the permanent tier.

@@ -45,13 +45,36 @@ const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 // for manual browser recovery via the journal.
 var downloadMasterURLs = []string{"MewPocket", "Origrid", "Uploadg"}
 
+// downloadMasterOrder picks the host order for this job. Uploadg stays first
+// while its api is healthy — it is the permanent archive and by far the fastest
+// path (MewPocket measured ~1 MB/s on 2026-12-19, so a 2 GB master took ~35 min).
+// While the Uploadg download-quota breaker is armed the order flips, because
+// Uploadg would only answer 429.
+func downloadMasterOrder(links map[string]string) []string {
+	if _, armed := uploadgQuotaOutageActive(); armed {
+		return []string{"MewPocket", "Origrid", "Uploadg"}
+	}
+	return []string{"Uploadg", "MewPocket", "Origrid"}
+}
+
+// hasAnyHostLink reports whether any of the given hosts still has a master link.
+func hasAnyHostLink(links map[string]string, hosts []string) bool {
+	for _, h := range hosts {
+		if links[h] != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // DownloadMaster downloads a recording from one of its master-archive links
 // into dest (a file path). When expectedHash is non-empty the downloaded
 // bytes are sha256-checked against it (the journal's file hash).
 func DownloadMaster(ctx context.Context, links map[string]string, dest, filename, expectedHash string, logf func(string, ...any)) error {
 	var errs []string
 	tried := false
-	for _, host := range downloadMasterURLs {
+	order := downloadMasterOrder(links)
+	for hostIdx, host := range order {
 		link := links[host]
 		if link == "" {
 			continue
@@ -81,10 +104,17 @@ func DownloadMaster(ctx context.Context, links map[string]string, dest, filename
 				os.Remove(part)
 			}
 			if isUploadgQuotaError(err) {
-				// Daily download-quota outage: no master can serve right now and
-				// cycling hosts/attempts only hammers the rate-limited API.
-				// Keep the .part for resume and abort the job fast — the worker
-				// breaker releases it without burning an attempt.
+				// Daily download-quota outage on this host. If another host still
+				// holds a copy (MewPocket), keep going — that is exactly what the
+				// fallback tier is for. Only when nothing else is left does the
+				// job abort: cycling hosts/attempts would just hammer the
+				// rate-limited API, and the worker breaker releases the job
+				// without burning an attempt.
+				if hasAnyHostLink(links, order[hostIdx+1:]) {
+					errs = append(errs, fmt.Sprintf("%s: %v", host, err))
+					logf("processing: %s download refused (quota outage), trying the next host: %v", host, err)
+					continue
+				}
 				logf("processing: %s download aborted (quota outage): %v", host, err)
 				return fmt.Errorf("download master aborted (%s): %w", host, err)
 			}

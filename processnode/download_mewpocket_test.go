@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // rangefile is a tiny in-memory file server that honours Range like the real
@@ -141,5 +142,33 @@ func TestParseContentRangeTotal(t *testing.T) {
 			t.Errorf("parseContentRangeTotal(%q) = (%d,%d,%v), want (%d,%d,%v)",
 				c.in, start, total, ok, c.wantStart, c.wantTotal, c.wantOK)
 		}
+	}
+}
+
+// TestDownloadMasterOrderPutsTheHealthyTierFirst pins the speed decision:
+// Uploadg (permanent, fast) first while its api is healthy, MewPocket first only
+// while the Uploadg download-quota breaker is armed.
+func TestDownloadMasterOrderPutsTheHealthyTierFirst(t *testing.T) {
+	links := map[string]string{
+		"Uploadg":   "https://uploadg.com/drive/s/abc",
+		"MewPocket": "https://mew-pocket.de5.net/files/abc.mp4",
+	}
+	uploadgQuotaUntil.Store(time.Now().Add(-time.Minute))
+	order := downloadMasterOrder(links)
+	if order[0] != "Uploadg" {
+		t.Fatalf("healthy Uploadg must be tried first, got %v", order)
+	}
+	uploadgQuotaUntil.Store(time.Now().Add(time.Hour))
+	defer uploadgQuotaUntil.Store(time.Now().Add(-time.Minute))
+	order = downloadMasterOrder(links)
+	if order[0] != "MewPocket" {
+		t.Fatalf("while the quota breaker is armed MewPocket must be tried first, got %v", order)
+	}
+	// A quota error on Uploadg must not abort while another host still has a copy.
+	if !hasAnyHostLink(links, order[1:]) {
+		t.Fatal("a remaining host link must keep the loop alive")
+	}
+	if hasAnyHostLink(links, []string{"Origrid"}) {
+		t.Fatal("no remaining link must abort")
 	}
 }
