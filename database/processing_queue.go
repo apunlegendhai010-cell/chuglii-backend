@@ -312,3 +312,74 @@ func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, erro
 	}
 	return out, nil
 }
+
+// ReadableMasterFilenames returns recording filenames whose master archive sits
+// on a host OTHER than the one currently quota-blocked (today: MewPocket), newest
+// first, limited to a small candidate set.
+//
+// Why this exists: while the Uploadg daily download quota is exhausted, queue
+// order says nothing about what can actually be processed. 795 rows queued
+// newest-first are all Uploadg-only, so strict FIFO (or strict newest-first)
+// parks the handful of recordings whose master is readable. The processor asks
+// for these candidates first and claims one of them, so the archive tier that
+// works keeps draining while the blocked tier waits for its reset.
+func (c *Client) ReadableMasterFilenames(limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	type row struct {
+		Filename string `json:"filename"`
+	}
+	var rows []row
+	path := fmt.Sprintf("/upload_journal?select=filename&host=eq.MewPocket&status=eq.success&order=created_at.desc&limit=%d", limit)
+	if err := c.get(path, &rows); err != nil {
+		return nil, fmt.Errorf("readable master filenames: %w", err)
+	}
+	seen := make(map[string]bool, len(rows))
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.Filename == "" || seen[r.Filename] {
+			continue
+		}
+		seen[r.Filename] = true
+		out = append(out, r.Filename)
+	}
+	return out, nil
+}
+
+// ClaimProcessingJobByName claims one pending job by filename. Returns (nil, nil)
+// when that recording is not queued (already processed, or never queued).
+func (c *Client) ClaimProcessingJobByName(nodeID, filename string) (*ProcessingJob, error) {
+	var jobs []ProcessingJob
+	path := fmt.Sprintf("/processing_queue?filename=eq.%s&status=eq.pending&order=created_at.desc&limit=1",
+		url.QueryEscape(filename))
+	if err := c.get(path, &jobs); err != nil {
+		return nil, fmt.Errorf("claim processing job by name: %w", err)
+	}
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	job := jobs[0]
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	resp, err := c.requestPrefer("PATCH",
+		fmt.Sprintf("/processing_queue?id=eq.%s&status=eq.pending", url.QueryEscape(job.ID)),
+		map[string]interface{}{
+			"status":     "processing",
+			"claimed_by": nodeID,
+			"claimed_at": now,
+			"attempts":   job.Attempts + 1,
+			"updated_at": now,
+		},
+		"return=representation")
+	if err != nil {
+		return nil, fmt.Errorf("claim processing job by name: %w", err)
+	}
+	var claimed []ProcessingJob
+	decErr := json.NewDecoder(resp.Body).Decode(&claimed)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 400 || decErr != nil || len(claimed) == 0 {
+		return nil, nil
+	}
+	return &claimed[0], nil
+}

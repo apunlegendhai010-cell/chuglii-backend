@@ -510,3 +510,32 @@ Now, while the outage is armed:
 * no global sleep: the loop only idles on an empty queue.
 
 `mastersAllOnUploadg()` is the single decision point (`processnode/quota.go`).
+
+### 13c. The 5 GB per-user quota is the real ceiling (found live 2026-12-19 05:00Z)
+
+The hub caps **large files per user**, not per bucket: `/api/config` reports
+`largeUserQuota: 5368709120` (5 GiB). Seven masters (5.29 GB) filled it, so
+every master upload from 03:14Z on returned
+
+```
+413: This upload would exceed your 5.00 GB large-file quota (4.93 GB already used)
+```
+
+54 such failures in 14 h, each falling back to Uploadg (113 Uploadg successes),
+which produced masters the processor cannot read while Uploadg's daily *download*
+quota is exhausted — hence pending 795 / done +111 instead of a clean drain.
+
+So MewPocket is a **transfer buffer with a 5 GiB ceiling**, not a 1.7 TB/day
+archive tier. It sustains roughly two average masters in flight (avg master
+1.94 GiB, 46 % above the 2 GiB per-file cap). Two things follow:
+
+* the operator decision that matters is `HF_USER_QUOTA` on the hub (e.g. `3tb`)
+  together with `HF_MAX_OBJECT_SIZE=8gb`; until then the fleet leans on Uploadg;
+* the processor must drain the recordings that DO have a readable master
+  immediately, whatever the queue order says — see below.
+
+`ReadableMasterFilenames()` + `ClaimProcessingJobByName()` let a worker claim a
+recording whose master sits on the healthy tier by name, before falling back to
+the queue head. Verified in production the same morning: the queued MewPocket
+masters were picked up, promoted to Uploadg and their copies deleted, returning
+the 5 GiB to the pool.

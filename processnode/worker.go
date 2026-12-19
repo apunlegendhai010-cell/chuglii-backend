@@ -210,11 +210,35 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 		if until, active := uploadgQuotaOutageActive(); active {
 			quotaOutage = true
 			if idx == 0 {
-				cfg.Logger.Warn("[%s/w%d] uploadg download quota outage until %s — claiming newest-first and skipping uploadg-only masters",
+				cfg.Logger.Warn("[%s/w%d] uploadg download quota outage until %s — preferring recordings archived on a readable host",
 					cfg.NodeID, idx, until.Format(time.RFC3339))
 			}
 		}
-		job, err := client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff, quotaOutage)
+		// During the outage, queue order is meaningless: hundreds of rows are
+		// Uploadg-only and unreadable, while a few have a master on the healthy
+		// tier. Ask for those candidates by name first, otherwise the loop would
+		// keep parking on the blocked head of the queue and the readable work
+		// would never drain.
+		var job *database.ProcessingJob
+		if quotaOutage {
+			if names, nErr := client.ReadableMasterFilenames(50); nErr == nil {
+				for _, name := range names {
+					cand, cErr := client.ClaimProcessingJobByName(cfg.NodeID, name)
+					if cErr != nil {
+						cfg.Logger.Warn("[%s/w%d] claim readable %s: %v", cfg.NodeID, idx, name, cErr)
+						break
+					}
+					if cand != nil {
+						job = cand
+						break
+					}
+				}
+			}
+		}
+		var err error
+		if job == nil {
+			job, err = client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff, quotaOutage)
+		}
 		if err != nil {
 			cfg.Logger.Warn("[%s/w%d] claim job: %v", cfg.NodeID, idx, err)
 			if !sleepCtx(ctx, cfg.PollInterval) {
