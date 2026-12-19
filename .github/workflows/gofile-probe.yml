@@ -1,0 +1,29 @@
+name: gofile-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'go test -run pattern'
+        required: false
+        default: 'TestLiveGoFileTransferProbe'
+
+concurrency:
+  group: gofile-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Probe GoFile as a transfer tier
+        env:
+          GOFILE_LIVE: '1'
+        run: |
+          cd backend 2>/dev/null || true
+          go test ./uploader/ -run "${{ inputs.test }}" -v -count=1 2>&1 | tail -60
