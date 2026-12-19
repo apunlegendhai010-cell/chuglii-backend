@@ -320,14 +320,21 @@ func (u *GoFileMasterUploader) ResolveDirectLink(parentCode, code, contentID, to
 }
 
 // DeleteContent removes a transfer copy once the recording is safe on the
-// permanent archive. Best effort: GoFile also expires untouched files on its own.
+// permanent archive. Verified live 2026-12-19: the delete is
+// `DELETE /contents` with a JSON body {"contentsId": "<file id>"} — the
+// /contents/{id} form answers 404. Best effort: GoFile also expires untouched
+// files on its own.
 func (u *GoFileMasterUploader) DeleteContent(contentID, token string) error {
 	if contentID == "" || token == "" {
 		return fmt.Errorf("gofile: delete needs content id and account token")
 	}
-	req, _ := http.NewRequest("DELETE", goFileAPIBase+"/contents/"+contentID, nil)
-	req.Header.Set("User-Agent", goFileUA)
-	req.Header.Set("Authorization", "Bearer "+token)
+	body, _ := json.Marshal(map[string]string{"contentsId": contentID})
+	req, err := http.NewRequest("DELETE", goFileAPIBase+"/contents", strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	setGoFileHeaders(req, token, false)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := u.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("gofile: delete: %w", err)
@@ -336,6 +343,9 @@ func (u *GoFileMasterUploader) DeleteContent(contentID, token string) error {
 	resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("gofile: delete status %d: %s", resp.StatusCode, snippet(b))
+	}
+	if !strings.Contains(string(b), `"status":"ok"`) {
+		return fmt.Errorf("gofile: delete refused: %s", snippet(b))
 	}
 	return nil
 }

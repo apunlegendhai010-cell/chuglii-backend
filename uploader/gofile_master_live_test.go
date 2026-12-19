@@ -43,6 +43,9 @@ func TestLiveGoFileMasterUpload(t *testing.T) {
 	req, _ := http.NewRequest("GET", link, nil)
 	req.Header.Set("User-Agent", goFileUA)
 	req.Header.Set("Range", "bytes=0-999999")
+	// The direct link is account-scoped: without this cookie GoFile answers the
+	// HTML download page instead of the bytes (verified 2026-12-19).
+	req.Header.Set("Cookie", strings.Join([]string{"accountToken", u.tokenOrEmpty()}, "="))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("download: %v", err)
@@ -50,8 +53,8 @@ func TestLiveGoFileMasterUpload(t *testing.T) {
 	n, _ := io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	t.Logf("range download: %d bytes=%d content-range=%q", resp.StatusCode, n, resp.Header.Get("Content-Range"))
-	if resp.StatusCode != 200 && resp.StatusCode != 206 {
-		t.Fatalf("download status %d", resp.StatusCode)
+	if resp.StatusCode != 206 {
+		t.Fatalf("download status %d, want 206 (cookie missing or link account-scoped)", resp.StatusCode)
 	}
 
 	// delete the transfer copy (best effort, same call the processor makes)
@@ -68,4 +71,12 @@ func TestLiveGoFileMasterUpload(t *testing.T) {
 			}
 		}
 	}
+}
+
+func (u *GoFileMasterUploader) tokenOrEmpty() string {
+	t, err := u.AccountToken()
+	if err != nil {
+		return ""
+	}
+	return t
 }
