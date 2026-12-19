@@ -119,7 +119,7 @@ func TestLiveGoFileTransferProbe(t *testing.T) {
 	}
 
 	// ── 3. try website-token formulas against /contents ─────────────────
-	salts := []string{"9844d94d963d30"}
+	salts := []string{"12af056dacea0b"}
 	if s := os.Getenv("GOFILE_WT_SALT"); s != "" {
 		salts = append([]string{s}, salts...)
 	}
