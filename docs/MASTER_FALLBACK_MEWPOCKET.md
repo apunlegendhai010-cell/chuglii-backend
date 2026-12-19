@@ -577,3 +577,24 @@ user, ~1 MB/s). Fine as a last resort; not a substitute for the permanent tier.
 Also verified in the same trace: the promote → delete handshake works when
 Uploadg accepts the upload, and the album shrank from 5.29 GB to 0.49 GB as the
 completed recordings' copies were reclaimed.
+
+### 13f. Alternatives evaluated 2026-12-19 10:4xZ (and why the promote wait is the win)
+
+Before touching code I probed the two obvious "free transfer tier" candidates:
+
+| host | result |
+|---|---|
+| GoFile | uploads ~4 MB/s (200 MB in 50 s) but `/contents/{id}` answers `401 error-token`, and with a fresh guest account `error-notPremium` — programmatic download needs their paid plan |
+| FileDitch | uploads **closed** (`HTTP 403 uploads closed`) — the fleet's playback leg already lost it |
+| MewPocket | 5 GiB per-user cap, ~1 MB/s reads (own instance, operator-raised `largeUserQuota` needed) |
+
+So there is no free, fast, large-file, machine-downloadable tier to substitute.
+What the trace DID show was that the promote step was itself the weak link: it
+called `UploadWithProgress`, which gives up after `hostSemAcquireTimeout` (2 min)
+when Uploadg's **two fleet-wide upload slots** are busy, so the sole master copy
+was left on MewPocket — filling its 5 GiB buffer and triggering the 413 storm.
+
+* `UploadgUploader.UploadForArchive()` waits up to **15 min** for a slot
+  (`acquireHostSemWithin`), and the processor uses it for the promote.
+* `acquireHostSem` keeps the 2-minute budget for everything else, so a
+  saturated playback host is still skipped rather than parking a worker.

@@ -74,6 +74,14 @@ const hostSemAcquireTimeout = 2 * time.Minute
 // later).  Unknown hosts return a no-op release with ok=true so they are
 // never accidentally throttled or failed.
 func acquireHostSem(host string) (release func(), ok bool) {
+	return acquireHostSemWithin(host, hostSemAcquireTimeout)
+}
+
+// acquireHostSemWithin is acquireHostSem with an explicit wait budget. Most
+// callers use the 2-minute default (a saturated host is skipped so the pipeline
+// keeps moving), but an upload that cannot be deferred — moving the only master
+// copy into the permanent archive — waits much longer instead of giving up.
+func acquireHostSemWithin(host string, wait time.Duration) (release func(), ok bool) {
 	hostSemMu.RLock()
 	sem := hostSems[host]
 	hostSemMu.RUnlock()
@@ -86,7 +94,10 @@ func acquireHostSem(host string) (release func(), ok bool) {
 		return func() { <-sem }, true
 	default:
 	}
-	timer := time.NewTimer(hostSemAcquireTimeout)
+	if wait <= 0 {
+		wait = hostSemAcquireTimeout
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case sem <- struct{}{}:

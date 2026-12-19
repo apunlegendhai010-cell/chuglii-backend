@@ -1206,7 +1206,11 @@ func promoteSoleMasterToUploadg(job *database.ProcessingJob, localPath string, l
 		return false
 	}
 	up := uploader.NewUploadgUploader(os.Getenv("UPLOADG_TOKEN"))
-	link, err := up.UploadWithProgress(path, nil)
+	// This upload is the only path to a permanent master for the recording, so
+	// it waits for a free Uploadg slot (up to 15 min) instead of reporting the
+	// host busy after the default 2 minutes — that is what stranded the copy on
+	// MewPocket and filled its 5 GiB quota on 2026-12-19.
+	link, err := up.UploadForArchive(path, nil)
 	if err != nil || strings.TrimSpace(link) == "" {
 		warnf("processing: %s kept on MewPocket (could not move it to Uploadg: %v)", job.Filename, err)
 		return false

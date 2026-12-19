@@ -67,11 +67,27 @@ func (u *UploadgUploader) Upload(filePath string) (string, error) {
 //  2. POST /file-entries/{id}/shareable-link → public link with
 //     expires_at=null. Return https://uploadg.com/drive/s/<hash>.
 func (u *UploadgUploader) UploadWithProgress(filePath string, progress ProgressFunc) (string, error) {
+	return u.uploadWithWait(filePath, progress, hostSemAcquireTimeout)
+}
+
+// archiveUploadgWait is how long a master move into the permanent archive waits
+// for one of Uploadg's two fleet-wide upload slots. The processor promotes the
+// only master copy of a recording here; skipping it (the 2-minute default) left
+// the recording with no master at all, so waiting is always the better trade.
+const archiveUploadgWait = 15 * time.Minute
+
+// UploadForArchive uploads a file to Uploadg that MUST land: it waits up to
+// archiveUploadgWait for an upload slot instead of reporting the host busy.
+func (u *UploadgUploader) UploadForArchive(filePath string, progress ProgressFunc) (string, error) {
+	return u.uploadWithWait(filePath, progress, archiveUploadgWait)
+}
+
+func (u *UploadgUploader) uploadWithWait(filePath string, progress ProgressFunc, wait time.Duration) (string, error) {
 	if u.token == "" {
 		return "", fmt.Errorf("Uploadg token not configured")
 	}
 
-	release, ok := acquireHostSem("Uploadg")
+	release, ok := acquireHostSemWithin("Uploadg", wait)
 	if !ok {
 		return "", fmt.Errorf("uploadg: upload slot busy — host saturated, skipped this attempt (deadline exceeded)")
 	}
