@@ -99,6 +99,14 @@ func (u *GoFileMasterUploader) AccountToken() (string, error) {
 	if u.token != "" {
 		return u.token, nil
 	}
+	// Fleet-wide account first: every node must address the SAME account, because
+	// resolving a direct link and deleting the transfer copy need the token of
+	// the account that uploaded the file. Creating a fresh guest account per node
+	// would leave the processor unable to read its peers' files.
+	if shared := server.LoadGoFileAccount(); shared != "" {
+		u.token = shared
+		return u.token, nil
+	}
 	req, err := http.NewRequest("POST", goFileAPIBase+"/accounts", nil)
 	if err != nil {
 		return "", err
