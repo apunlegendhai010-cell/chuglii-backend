@@ -1,10 +1,7 @@
 package uploader
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -13,21 +10,6 @@ import (
 	"testing"
 	"time"
 )
-
-// goFileWT reproduces gofile.io/js/wt.obf.js:
-//
-//	sha256("{userAgent}::{language}::{accountToken}::{floor(epoch/14400)}::{salt}")
-//
-// It must be sent as the X-Website-Token HEADER. Verified 2026-12-19 from a
-// fleet runner: the same value in ?wt= answers 401 error-notPremium, while the
-// header is accepted (200 error-notFound for an unknown code, 200 ok for a
-// real one).
-func goFileWT(ua, lang, accountToken string, now time.Time) string {
-	const salt = "12af056dacea0b"
-	win := now.Unix() / 14400
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s::%s::%s::%d::%s", ua, lang, accountToken, win, salt)))
-	return hex.EncodeToString(sum[:])
-}
 
 // TestLiveGoFileTransferRoundTrip is the decisive check for using GoFile as the
 // master transfer tier: guest account -> authenticated upload -> resolve the

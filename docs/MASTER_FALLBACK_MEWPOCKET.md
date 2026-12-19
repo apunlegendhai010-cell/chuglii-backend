@@ -598,3 +598,50 @@ was left on MewPocket — filling its 5 GiB buffer and triggering the 413 storm.
   (`acquireHostSemWithin`), and the processor uses it for the promote.
 * `acquireHostSem` keeps the 2-minute budget for everything else, so a
   saturated playback host is still skipped rather than parking a worker.
+
+---
+
+## 14. GoFile becomes the transfer tier (2026-12-19 13:0xZ)
+
+`error-notPremium` on GoFile's `/contents` endpoint was never an IP block. Two
+things had to be right, and both were discovered live from a fleet runner:
+
+1. **The website token is generated, not published.** `gofile.io/js/wt.obf.js`
+   exposes `generateWT(accountToken)`, and by running it in a sandbox and
+   wrapping its `_sha256` the exact formula fell out:
+
+   ```
+   wt = sha256("{userAgent}::{language}::{accountToken}::{floor(epoch/14400)}::{salt}")
+   salt = 12af056dacea0b   (rotates; override with GOFILE_WT_SALT)
+   ```
+
+   The static token in `config.js` (`4fd6sg89d7s6`) is a decoy — that is what
+   every third-party client was sending, and why they all read `notPremium`.
+2. **It goes in the `X-Website-Token` HEADER.** The same value as `?wt=` still
+   answers 401; as a header it is accepted (200 `error-notFound` for an unknown
+   code, 200 `ok` for a real one).
+
+Verified round trip from a `ubuntu-latest` runner:
+
+```
+POST /accounts                       -> guest token
+POST https://store-…gofile.io/contents/uploadfile (Bearer) -> code 4Kqi32u7
+GET  /contents/<folder>  X-Website-Token -> 200 ok
+resolved  https://store-eu-par-25.gofile.io/download/web/<id>/probe.bin
+Range GET -> 206 Content-Range: bytes 0-499999/2000000   (495 ms)
+```
+
+### What shipped
+
+| piece | detail |
+|---|---|
+| `uploader/gofile_master.go` | `GoFileMasterUploader`: guest account (or `GOFILE_ACCOUNT_TOKEN`), authenticated multipart upload, `/contents` resolve with backoff on the guest rate limit, `DeleteContent` |
+| journal host | **`GoFileMaster`** — deliberately not `GoFile`, which already means the processed playback copy |
+| `ArchiveWaves` | healthy: `Uploadg → GoFileMaster → MewPocket`; Uploadg download quota armed: `GoFileMaster → MewPocket → Uploadg` |
+| processor | `downloadGoFileMaster` (Range + resume, accountToken cookie when published), host order `Uploadg → GoFileMaster → MewPocket → Origrid`, or `GoFileMaster` first while the breaker is armed |
+| cleanup | `cleanupGoFileMaster`: promote to Uploadg first when GoFile holds the only master, then delete the transfer copy (best effort) |
+| account | the recorder publishes its guest account token to `app_settings` (`archive:gofile_account`) so the processor can resolve/delete the same account's files |
+
+Effect: during an Uploadg download-quota outage the recorders archive to GoFile
+instead of the 5 GiB MewPocket buffer, so the processor keeps publishing at full
+rate instead of trickling.

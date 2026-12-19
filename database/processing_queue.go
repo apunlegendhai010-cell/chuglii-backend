@@ -304,7 +304,7 @@ func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, erro
 		// Hxfile/FreeDL/Origrid: retired 2026-12-16; kept for historical rows.
 		// PeeStream/StreamOrigin (cold copies, 2026-12-17) were demoted the same
 		// day (machine-downloadable policy) and stay playback-classified.
-		case "Uploadg", "MewPocket", "Origrid", "Hxfile", "FreeDL":
+		case "Uploadg", "GoFileMaster", "MewPocket", "Origrid", "Hxfile", "FreeDL":
 			if _, exists := out[r.Host]; !exists {
 				out[r.Host] = r.Link
 			}

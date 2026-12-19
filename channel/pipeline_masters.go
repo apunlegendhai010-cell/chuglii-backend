@@ -97,9 +97,13 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 	// waves are swapped so the copy lands where node-6 can actually read it
 	// (uploads to Uploadg keep working during that outage, which is how 17 h of
 	// unreadable masters piled up on 2026-12-18).
+	//
+	// Since 2026-12-19 that means GoFileMaster first: GoFile is quota-free for
+	// the fleet and its resolved direct link answers 206 + Content-Range, while
+	// MewPocket is capped at 5 GiB per user and serves ~1 MB/s.
 	uploadgBlocked := server.UploadgDownloadQuotaArmed()
 	if uploadgBlocked {
-		ch.Info("master: %s — Uploadg download quota outage is live, archiving to MewPocket instead", filename)
+		ch.Info("master: %s — Uploadg download quota outage is live, archiving to the GoFile transfer tier instead", filename)
 	}
 	waves := mu.ArchiveWaves(fileSize, uploadgBlocked)
 	if len(waves) == 0 {

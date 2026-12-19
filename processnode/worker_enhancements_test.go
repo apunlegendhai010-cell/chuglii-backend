@@ -208,3 +208,18 @@ func TestCleanupSkipsWhenDisabled(t *testing.T) {
 	// lookup needs a database, so an early return is the only safe behaviour.
 	cleanupMewPocketMaster(&database.ProcessingJob{FileHash: "h", Filename: "f.mp4"}, "", func(string, ...any) {}, func(string, ...any) {})
 }
+
+// TestGoFileContentID pins the id extraction from a resolved GoFile direct link
+// (the delete endpoint needs the content id, not the URL).
+func TestGoFileContentID(t *testing.T) {
+	cases := map[string]string{
+		"https://store-eu-par-25.gofile.io/download/web/ca348f2f-dbc6-41fa-bda5-8a887c8fc230/probe.bin": "ca348f2f-dbc6-41fa-bda5-8a887c8fc230",
+		"https://store-eu-par-25.gofile.io/download/web/abc123/clip.mp4?token=x":                        "abc123",
+		"https://example.com/whatever.mp4":                                                              "",
+	}
+	for link, want := range cases {
+		if got := goFileContentID(link); got != want {
+			t.Fatalf("goFileContentID(%q) = %q, want %q", link, got, want)
+		}
+	}
+}

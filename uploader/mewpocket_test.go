@@ -496,28 +496,38 @@ func TestArchiveWavesKeepExactlyOneCopy(t *testing.T) {
 
 	m := NewMastersUploader()
 
-	// Normal: Uploadg first, MewPocket only if Uploadg produced nothing.
+	// Normal: Uploadg first, then the two transfer tiers as fallbacks.
 	waves := m.ArchiveWaves(1<<30, false)
-	if len(waves) != 2 || len(waves[0]) != 1 || waves[0][0] != "Uploadg" {
-		t.Fatalf("normal waves = %v, want [[Uploadg] [MewPocket]]", waves)
+	want := []string{"Uploadg", "GoFileMaster", "MewPocket"}
+	if len(waves) != len(want) {
+		t.Fatalf("normal waves = %v, want one wave per host %v", waves, want)
 	}
-	if waves[1][0] != "MewPocket" {
-		t.Fatalf("normal fallback = %v, want MewPocket", waves[1])
+	for i, h := range want {
+		if len(waves[i]) != 1 || waves[i][0] != h {
+			t.Fatalf("normal wave %d = %v, want [%s]", i, waves[i], h)
+		}
 	}
 
-	// Uploadg download-quota outage: swap, so the ONE copy lands where the
-	// processor can read it.
+	// Uploadg download-quota outage: GoFile (quota-free, resolvable) becomes the
+	// primary, MewPocket next, Uploadg last (uploads work, reads are refused).
 	waves = m.ArchiveWaves(1<<30, true)
-	if len(waves) != 2 || waves[0][0] != "MewPocket" || waves[1][0] != "Uploadg" {
-		t.Fatalf("outage waves = %v, want [[MewPocket] [Uploadg]]", waves)
+	outage := []string{"GoFileMaster", "MewPocket", "Uploadg"}
+	if len(waves) != len(outage) {
+		t.Fatalf("outage waves = %v, want %v", waves, outage)
+	}
+	for i, h := range outage {
+		if waves[i][0] != h {
+			t.Fatalf("outage wave %d = %v, want [%s]", i, waves[i], h)
+		}
 	}
 
-	// Above the MewPocket tier ceiling only Uploadg remains — and the file is
-	// not offered to a host that would reject it.
+	// Above the MewPocket tier ceiling that host is skipped — the file is not
+	// offered to a host that would reject it. GoFile stays (no per-file cap in
+	// the fleet's config).
 	t.Setenv("MEWPOCKET_MAX_FILE", "1gb")
 	m2 := NewMastersUploader()
 	waves = m2.ArchiveWaves(4<<30, false)
-	if len(waves) != 1 || waves[0][0] != "Uploadg" {
-		t.Fatalf("4 GiB waves = %v, want [[Uploadg]]", waves)
+	if len(waves) != 2 || waves[0][0] != "Uploadg" || waves[1][0] != "GoFileMaster" {
+		t.Fatalf("4 GiB waves = %v, want [[Uploadg] [GoFileMaster]]", waves)
 	}
 }

@@ -316,7 +316,10 @@ func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
 	// Uploadg's daily API download limit starves the processing node for hours
 	// every day; both are download-only archives whose links never reach the
 	// site player.
-	want := []string{"Uploadg", "MewPocket"}
+	// 2026-12-19: GoFileMaster joins as the quota-free transfer tier (verified
+	// machine-downloadable from a fleet runner: 206 + Content-Range on the
+	// resolved direct link).
+	want := []string{"Uploadg", "GoFileMaster", "MewPocket"}
 	if len(MasterHosts) != len(want) {
 		t.Fatalf("active master hosts = %v, want %v", MasterHosts, want)
 	}

@@ -65,7 +65,7 @@ import (
 // master back (no download quota, Range/resume). Its links are master-only for
 // exactly the same reason Uploadg's are: /files/<name> is a download page, not
 // a player.
-var MasterHosts = []string{"Uploadg", "MewPocket"}
+var MasterHosts = []string{"Uploadg", "GoFileMaster", "MewPocket"}
 
 // LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
 // anymore, but their existing journal links remain master-only.
@@ -73,7 +73,7 @@ var LegacyMasterHosts = []string{"Origrid", "Hxfile", "FreeDL"}
 
 // masterJournalHosts are the fan-out hosts whose journal links must never
 // leak into playback upload_links.
-var masterJournalHosts = []string{"Uploadg", "MewPocket"}
+var masterJournalHosts = []string{"Uploadg", "GoFileMaster", "MewPocket"}
 
 var masterHostSet = func() map[string]bool {
 	m := map[string]bool{}
@@ -137,6 +137,7 @@ type MastersUploader struct {
 	uploadg   *UploadgUploader
 	freedl    *FreedlUploader
 	mewPocket *MewPocketUploader
+	goFile    *GoFileMasterUploader
 	available map[string]uploaderFunc
 	once      sync.Once
 }
@@ -147,6 +148,7 @@ func NewMastersUploader() *MastersUploader {
 		uploadg:   NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
 		freedl:    NewFreedlUploader(),
 		mewPocket: NewMewPocketUploader(),
+		goFile:    NewGoFileMasterUploader(),
 	}
 }
 
@@ -162,6 +164,9 @@ func (m *MastersUploader) AvailableMasters() []string {
 		}
 		if m.mewPocket.Configured() {
 			m.available["MewPocket"] = m.mewPocket.UploadWithProgress
+		}
+		if m.goFile.Configured() {
+			m.available["GoFileMaster"] = m.goFile.UploadWithProgress
 		}
 	})
 	out := make([]string, 0, len(m.available))
@@ -253,20 +258,28 @@ func (m *MastersUploader) ArchiveWaves(size int64, uploadgBlocked bool) [][]stri
 		return false
 	}
 
-	primary, fallback := "Uploadg", "MewPocket"
+	// Order matters and flips with the Uploadg download-quota breaker:
+	//   healthy : Uploadg (permanent archive, fast) -> GoFileMaster -> MewPocket
+	//   blocked : GoFileMaster (quota-free, readable, resolvable with the
+	//             generated website token) -> MewPocket (5 GiB, ~1 MB/s) ->
+	//             Uploadg (uploads still work, downloads are refused)
+	order := []string{"Uploadg", "GoFileMaster", "MewPocket"}
 	if uploadgBlocked {
-		primary, fallback = "MewPocket", "Uploadg"
+		order = []string{"GoFileMaster", "MewPocket", "Uploadg"}
 	}
 	var waves [][]string
-	if has(primary) {
-		waves = append(waves, []string{primary})
-	}
-	if has(fallback) {
-		waves = append(waves, []string{fallback})
+	for _, h := range order {
+		if has(h) {
+			waves = append(waves, []string{h})
+		}
 	}
 	// Any other configured archive host (FreeDL historically) is a last resort.
+	seen := map[string]bool{}
+	for _, h := range order {
+		seen[h] = true
+	}
 	for _, h := range avail {
-		if h != primary && h != fallback {
+		if !seen[h] {
 			waves = append(waves, []string{h})
 		}
 	}

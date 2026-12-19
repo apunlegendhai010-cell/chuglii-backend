@@ -44,7 +44,8 @@ var (
 		"VikingFile": make(chan struct{}, defaultHostConcurrency),
 		"AsiaStream": make(chan struct{}, 5),
 		// Master-archive tier (see defaultUploadgConcurrency above).
-		"Uploadg": make(chan struct{}, defaultUploadgConcurrency),
+		"Uploadg":      make(chan struct{}, defaultUploadgConcurrency),
+		"GoFileMaster": make(chan struct{}, 4),
 		// Image upload hosts (thumbnails, sprites, previews)
 		"Catbox":         make(chan struct{}, defaultHostConcurrency),
 		"Pixhost":        make(chan struct{}, defaultHostConcurrency),

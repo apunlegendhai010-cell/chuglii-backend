@@ -467,6 +467,7 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 			cached = ""
 		}
 		cleanupMewPocketMaster(job, cached, logf, warnf)
+		cleanupGoFileMaster(job, cached, logf, warnf)
 		return nil
 	}
 
@@ -614,6 +615,7 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	// The MewPocket copy was a transfer buffer: the recording is now on the
 	// playback hosts, so free that storage.
 	cleanupMewPocketMaster(job, processedPath, logf, warnf)
+	cleanupGoFileMaster(job, processedPath, logf, warnf)
 	pruneCache(cfg)
 	return nil
 }
@@ -1220,4 +1222,79 @@ func promoteSoleMasterToUploadg(job *database.ProcessingJob, localPath string, l
 	}
 	logf("processing: %s moved from MewPocket to Uploadg (permanent archive) — transfer copy will be dropped", job.Filename)
 	return true
+}
+
+// goFileContentID pulls the GoFile content id out of a resolved direct link:
+// https://store-eu-par-25.gofile.io/download/web/<id>/<name> -> <id>.
+func goFileContentID(link string) string {
+	const marker = "/download/web/"
+	i := strings.Index(link, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := link[i+len(marker):]
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		rest = rest[:j]
+	}
+	return rest
+}
+
+// cleanupGoFileMaster drops the GoFile transfer copy once the recording is
+// safe on the permanent archive. Same rule as the MewPocket copy: if GoFile
+// holds the ONLY master, it is moved to Uploadg first and kept when that move
+// fails. Deletion is best effort — GoFile also expires untouched files on its
+// own, and the copy is worthless once Uploadg has the recording.
+func cleanupGoFileMaster(job *database.ProcessingJob, localPath string, logf, warnf func(string, ...any)) {
+	if strings.TrimSpace(os.Getenv("MEWPOCKET_DELETE_AFTER_FANOUT")) == "0" {
+		return
+	}
+	if job == nil || job.FileHash == "" {
+		return
+	}
+	entries, err := server.LoadJournalByHash(job.FileHash)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	var gfLink string
+	otherMaster := false
+	for _, e := range entries {
+		if e.Status != "success" || e.Link == "" {
+			continue
+		}
+		switch e.Host {
+		case uploader.GoFileMasterHost:
+			if gfLink == "" {
+				gfLink = e.Link
+			}
+		case "Uploadg", "Origrid":
+			otherMaster = true
+		}
+	}
+	if gfLink == "" {
+		return
+	}
+	if !otherMaster {
+		keepSole := strings.TrimSpace(os.Getenv("MEWPOCKET_KEEP_SOLE_MASTER")) == "1"
+		if keepSole {
+			logf("processing: %s kept on GoFile (MEWPOCKET_KEEP_SOLE_MASTER=1 — it is the only master copy)", job.Filename)
+			return
+		}
+		if !promoteSoleMasterToUploadg(job, localPath, logf, warnf) {
+			return
+		}
+	}
+	id := goFileContentID(gfLink)
+	acct := server.LoadGoFileAccount()
+	if id == "" || acct == "" {
+		warnf("processing: %s — GoFile copy not deleted (id=%q, account=%v)", job.Filename, id, acct != "")
+		return
+	}
+	if derr := uploader.NewGoFileMasterUploader().DeleteContent(id, acct); derr != nil {
+		warnf("processing: could not delete %s from GoFile: %v", job.Filename, derr)
+		return
+	}
+	if jerr := server.SaveJournalEntry(job.FileHash, job.Filename, uploader.GoFileMasterHost, "deleted", "", 0, "removed after fan-out"); jerr != nil {
+		warnf("processing: could not mark the GoFile copy of %s as deleted: %v", job.Filename, jerr)
+	}
+	logf("processing: %s deleted from GoFile (fan-out complete, transfer copy freed)", job.Filename)
 }

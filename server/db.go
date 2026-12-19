@@ -2245,3 +2245,37 @@ func UploadgDownloadQuotaArmed() bool {
 	uploadgQuotaStateMu.Unlock()
 	return until.After(time.Now())
 }
+
+// ─── GoFile transfer tier account ────────────────────────────────────────────
+//
+// GoFile files are owned by the (guest) account that uploaded them: resolving
+// the direct link and deleting the transfer copy both require that account's
+// token. The recording node creates the account and publishes the token here so
+// the processor can address the same account. It is a throwaway guest token —
+// it grants access to the transfer copies only.
+
+const goFileAccountKey = "archive:gofile_account"
+
+// PublishGoFileAccount stores the GoFile guest account token fleet-wide.
+func PublishGoFileAccount(token string) error {
+	client := GetDBClient()
+	if client == nil {
+		return fmt.Errorf("Supabase not configured")
+	}
+	return client.SaveSetting(goFileAccountKey, map[string]string{"token": token})
+}
+
+// LoadGoFileAccount returns the published GoFile account token, or "".
+func LoadGoFileAccount() string {
+	client := GetDBClient()
+	if client == nil {
+		return ""
+	}
+	var st struct {
+		Token string `json:"token"`
+	}
+	if err := client.GetSetting(goFileAccountKey, &st); err != nil {
+		return ""
+	}
+	return st.Token
+}
